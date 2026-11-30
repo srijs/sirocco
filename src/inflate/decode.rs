@@ -41,7 +41,7 @@ const fn can_consume_and_then_preload(consume: u32, preload: u32) -> bool {
 /// Worst-case output bytes written per fastloop iteration: two literals, a
 /// max-length match, and the word-copy overrun. (Three literals and no match
 /// write three bytes.)
-const FASTLOOP_MAX_BYTES_WRITTEN: usize = 2 + MAX_MATCH_LEN + (5 * WORDBYTES) - 1;
+pub(super) const FASTLOOP_MAX_BYTES_WRITTEN: usize = 2 + MAX_MATCH_LEN + (5 * WORDBYTES) - 1;
 
 /// Output bytes that the tail fastloop needs ahead of it to start an
 /// iteration: room for the three literals it may write. It checks that each

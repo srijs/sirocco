@@ -20,7 +20,8 @@ Fast DEFLATE, zlib and gzip compression and decompression in pure Rust.
   finish flushes. `inflate::Reader` reads from any `BufRead`, and
   `deflate::Writer` writes to any `Write`.
 - **Scanning.** `inflate::Scanner` finds where a stream ends and how long
-  its output is without writing it, for example to walk a git pack.
+  its output is without writing it, for example to walk a git pack. With a
+  maximum length, it cuts short a stream whose output passes it.
 - **Safe.** The encoder is safe Rust, and so is the decoder but for calling
   into code compiled for the CPU features detected at runtime.
 - **`no_std`.** Encoding and decoding, streaming included, work without an

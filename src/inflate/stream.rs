@@ -72,6 +72,9 @@ pub(super) struct Core<const WRITE: bool> {
     check: Check,
     total_in: u64,
     total_out: u64,
+    /// Without `WRITE`, the most output a stream may have. Kept across
+    /// streams.
+    max_len: Option<u64>,
 }
 
 impl<const WRITE: bool> Core<WRITE> {
@@ -91,6 +94,7 @@ impl<const WRITE: bool> Core<WRITE> {
             check: Self::new_check(format),
             total_in: 0,
             total_out: 0,
+            max_len: None,
         }
     }
 
@@ -164,12 +168,32 @@ impl<const WRITE: bool> Core<WRITE> {
 
     /// The output length to pass `decode::run`: the buffer's, which it uses
     /// anyway with `WRITE`. Without, a limit well short of overflowing the
-    /// position (on 32-bit), where it pauses.
-    const fn out_len(buf: &[u8]) -> usize {
+    /// position (on 32-bit), where it pauses, or sooner with a `max_len`.
+    ///
+    /// That stop is a fastloop margin past `max_len`, so that short streams,
+    /// such as most of a git pack's, aren't left to the slow generic loop;
+    /// [`check_len`](Self::check_len) enforces the limit itself.
+    fn out_len(&self, buf: &[u8]) -> usize {
         if WRITE {
-            buf.len()
+            return buf.len();
+        }
+        let Some(max_len) = self.max_len else {
+            return usize::MAX / 2;
+        };
+        let left = max_len.saturating_sub(self.total_out);
+        let left = usize::try_from(left).unwrap_or(usize::MAX);
+        self.pos
+            .saturating_add(left)
+            .saturating_add(decode::FASTLOOP_MAX_BYTES_WRITTEN)
+            .min(usize::MAX / 2)
+    }
+
+    /// Fails a stream whose output is past `max_len`.
+    fn check_len(&self) -> Result<(), Error> {
+        if !WRITE && self.max_len.is_some_and(|m| self.total_out > m) {
+            Err(Error::InsufficientSpace)
         } else {
-            usize::MAX / 2
+            Ok(())
         }
     }
 
@@ -199,7 +223,7 @@ impl<const WRITE: bool> Core<WRITE> {
         // The header, body and trailer in turn, each from all of the input
         // left, so that an error is found where zlib finds it.
         let start = body_start(format, input)?;
-        let out_len = Self::out_len(buf);
+        let out_len = self.out_len(buf);
         let r = decode::run::<false, WRITE>(
             &mut self.tables,
             &input[start..],
@@ -272,12 +296,16 @@ impl<const WRITE: bool> Core<WRITE> {
                     }
                     self.stage = Stage::Body;
                 }
-                Stage::Body => match self.body(input, ip, buf, end)? {
-                    Step::Continue => {}
-                    Step::NeedInput => return need_input(end),
-                    Step::Full => return Ok(Stop::Full),
-                    Step::Done => self.stage = Stage::Trailer,
-                },
+                Stage::Body => {
+                    let step = self.body(input, ip, buf, end)?;
+                    self.check_len()?;
+                    match step {
+                        Step::Continue => {}
+                        Step::NeedInput => return need_input(end),
+                        Step::Full => return Ok(Stop::Full),
+                        Step::Done => self.stage = Stage::Trailer,
+                    }
+                }
                 Stage::Trailer => {
                     let complete = self.collect_trailer(input, ip);
                     self.check.verify(&self.trailer[..self.trailer_len])?;
@@ -304,7 +332,7 @@ impl<const WRITE: bool> Core<WRITE> {
             // Matches reach back at most `WINDOW`.
             self.pos = self.pos.min(WINDOW);
         }
-        let out_len = Self::out_len(buf);
+        let out_len = self.out_len(buf);
         let fresh = core::mem::replace(&mut self.fresh, false);
 
         if self.carry_len == 0 {
@@ -707,6 +735,9 @@ impl Decoder {
 /// The zlib and gzip checksums can't be checked; the gzip size is. Use it to
 /// walk concatenated streams, like a git pack, or to size a buffer.
 ///
+/// A [maximum length](Self::set_max_len) cuts short a stream with more
+/// output, such as a git pack entry longer than its header says.
+///
 /// It never allocates. Once a stream is done, the next call starts a new one.
 ///
 /// ```
@@ -751,8 +782,24 @@ impl Scanner {
 
     core_methods! {
         format: "The format this scanner reads.",
-        reset: "Abandons the current stream.",
+        reset: "Abandons the current stream; the [maximum length](Self::set_max_len) stays.",
         total_out: "Output bytes of the current (or just finished) stream so far.",
+    }
+
+    /// Limits each stream's output to `max_len` bytes (or lifts the limit).
+    ///
+    /// A stream with more output fails with [`Error::InsufficientSpace`]; one with exactly
+    /// `max_len` is fine. The limit holds for every stream from the next call on, until it is set
+    /// again.
+    pub fn set_max_len(&mut self, max_len: Option<u64>) {
+        self.core.max_len = max_len;
+    }
+
+    /// The limit on each stream's output, set by
+    /// [`set_max_len`](Self::set_max_len).
+    #[must_use]
+    pub const fn max_len(&self) -> Option<u64> {
+        self.core.max_len
     }
 
     /// Decodes `input` without writing the output.

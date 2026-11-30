@@ -43,7 +43,8 @@
 //! ```
 //!
 //! - [`inflate::Scanner`] finds a stream's end and output length without
-//!   writing it, for example to walk a git pack.
+//!   writing it, for example to walk a git pack, and can cut short a stream
+//!   whose output passes a limit.
 //!
 //! # Features
 //!

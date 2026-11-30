@@ -98,7 +98,18 @@ fn stream(
 /// Scans `c` in pieces of the `in_sizes` (cycled): the output length and the
 /// input used.
 fn scan(format: Format, c: &[u8], in_sizes: &[usize]) -> Result<(u64, usize), Error> {
+    scan_limited(format, c, in_sizes, None)
+}
+
+/// [`scan`] with each stream's output limited to `max_len`.
+fn scan_limited(
+    format: Format,
+    c: &[u8],
+    in_sizes: &[usize],
+    max_len: Option<u64>,
+) -> Result<(u64, usize), Error> {
     let mut s = Scanner::new(format);
+    s.set_max_len(max_len);
     let mut pos = 0;
     for i in 0.. {
         let n = in_sizes[i % in_sizes.len()].min(c.len() - pos);
@@ -833,6 +844,95 @@ fn reader_errors_wrap_the_decode_error() {
     assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
 }
 
+/// A raw DEFLATE stream of a zero literal and `matches` 258-byte matches
+/// at offset 1: `1 + 258 * matches` zero bytes. Its codes are the densest:
+/// 1-bit codewords for the match and offset, so that without `end`, every
+/// zero byte appended is 4 more matches (1032 bytes), and it never ends.
+fn bomb(matches: usize, end: bool) -> Vec<u8> {
+    let mut precode = [0; 19];
+    precode[..3].copy_from_slice(&complete_lens(3, 1));
+    // The match, a zero literal and end of block.
+    let mut litlen = [0; 286];
+    litlen[285] = 1;
+    litlen[0] = 2;
+    litlen[256] = 2;
+    let mut body = vec![Codeword::Litlen(0)];
+    for _ in 0..matches {
+        body.extend([Codeword::Litlen(285), Codeword::Raw(0, 1)]);
+    }
+    if end {
+        body.push(Codeword::Litlen(256));
+    }
+    dynamic_block_stream(&precode, &litlen, &[1], &body)
+}
+
+#[test]
+fn a_bomb_is_scanned_up_to_the_max_len() {
+    // 1 MiB of output takes about 1 KiB of the bomb; the 4 KiB piece
+    // would be 4 MiB.
+    const MAX_LEN: u64 = 1 << 20;
+    let mut s = Scanner::new(Format::Deflate);
+    s.set_max_len(Some(MAX_LEN));
+    assert_eq!(s.scan(&bomb(0, false), false), Ok(None));
+    assert_eq!(s.scan(&[0; 4096], false), Err(Error::InsufficientSpace));
+    let past = s.total_out() - MAX_LEN;
+    assert!(past > 0 && past <= 1024, "{past} bytes past the limit");
+}
+
+#[test]
+fn a_scan_allows_exactly_the_max_len() {
+    let in_sizes: [&[usize]; 4] = [&[usize::MAX], &[1], &[7, 1, 300], &[4096]];
+    for matches in [0, 1, 2, 100, 5000] {
+        let c = bomb(matches, true);
+        let len = 1 + 258 * matches as u64;
+        for sizes in in_sizes {
+            for max_len in [None, Some(len + 1), Some(len)] {
+                let r = scan_limited(Format::Deflate, &c, sizes, max_len);
+                assert_eq!(
+                    r,
+                    Ok((len, c.len())),
+                    "{matches} matches, {max_len:?}, {sizes:?}"
+                );
+            }
+            for max_len in [len - 1, len / 2, 0] {
+                let r = scan_limited(Format::Deflate, &c, sizes, Some(max_len));
+                let what = format!("{matches} matches, {max_len}, {sizes:?}");
+                assert_eq!(r, Err(Error::InsufficientSpace), "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_max_len_holds_until_set_again() {
+    let c = bomb(10, true);
+    let mut s = Scanner::new(Format::Deflate);
+    assert_eq!(s.max_len(), None);
+    s.set_max_len(Some(100));
+    assert_eq!(s.max_len(), Some(100));
+    assert_eq!(s.scan(&c, true), Err(Error::InsufficientSpace));
+    assert_eq!(s.scan(&c, true), Err(Error::InsufficientSpace));
+    s.set_max_len(Some(2581));
+    assert_eq!(s.scan(&c, true), Ok(Some(c.len())));
+    s.set_max_len(None);
+    assert_eq!(s.scan(&c, true), Ok(Some(c.len())));
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn scan_reader_honors_the_max_len() {
+    let c = [bomb(10, true), bomb(20, true)].concat();
+    let mut reader = &c[..];
+    let mut s = Scanner::new(Format::Deflate);
+    s.set_max_len(Some(2581));
+    let l = s.scan_reader(&mut reader).unwrap();
+    assert_eq!(l.decompressed, 2581);
+    let e = s.scan_reader(&mut reader).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+    let inner = e.get_ref().and_then(|e| e.downcast_ref::<Error>());
+    assert_eq!(inner, Some(&Error::InsufficientSpace));
+}
+
 #[cfg(feature = "std")]
 #[test]
 fn scan_reader_stops_at_the_end_of_each_stream() {
@@ -1020,6 +1120,7 @@ proptest! {
         in_sizes in in_sizes(),
         buf_len in buf_len(),
         trailing in prop::collection::vec(any::<u8>(), 0..20),
+        under in 1u64..1000,
     ) {
         let format = FORMATS[f];
         let mut c = reference_compress(format, level, &data);
@@ -1029,7 +1130,16 @@ proptest! {
         let (out, consumed) = stream(format, &c, &in_sizes, buf_len).unwrap();
         prop_assert!(out == data);
         prop_assert_eq!(consumed, len);
-        prop_assert_eq!(scan(format, &c, &in_sizes), Ok((data.len() as u64, len)));
+        let want = Ok((data.len() as u64, len));
+        prop_assert_eq!(scan(format, &c, &in_sizes), want);
+        // A scan is cut short with less output allowed, and only then.
+        let max = |m| scan_limited(format, &c, &in_sizes, Some(m));
+        prop_assert_eq!(max(data.len() as u64), want);
+        prop_assert_eq!(max(data.len() as u64 + under), want);
+        if !data.is_empty() {
+            let r = max((data.len() as u64).saturating_sub(under));
+            prop_assert_eq!(r, Err(Error::InsufficientSpace));
+        }
     }
 
     /// A short buffer is filled with the start of the output.
