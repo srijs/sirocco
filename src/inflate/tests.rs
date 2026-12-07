@@ -13,6 +13,8 @@ use super::tables::{NUM_LITLEN_SYMS, STATIC_LENS};
 use super::*;
 use crate::Format;
 
+mod resume;
+
 const FORMATS: [Format; 3] = [Format::Deflate, Format::Zlib, Format::Gzip];
 
 /// Compresses with miniz_oxide (level capped at 10), keeping C out of this

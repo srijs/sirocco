@@ -220,6 +220,11 @@ pub(super) struct Resume {
     match_offset: u16,
     /// Whether it stopped for more input rather than more output space.
     need_input: bool,
+    /// Whether it stopped at the end of a block but the last, as asked.
+    pub(super) block_end: bool,
+    /// Asks the decode resuming from here to stop at the end of each block
+    /// but the last. Here rather than an argument, which slowed decoding.
+    pub(super) stop_at_block: bool,
 }
 
 impl Resume {
@@ -231,6 +236,8 @@ impl Resume {
         match_left: 0,
         match_offset: 0,
         need_input: false,
+        block_end: false,
+        stop_at_block: false,
     };
 
     /// A resume point at `at`. Unless implicit zero bytes were consumed
@@ -248,6 +255,19 @@ impl Resume {
             at,
             in_block,
             need_input,
+            ..Resume::START
+        }
+    }
+
+    /// The start of a block that begins `nbits` (at most 7) bits before the
+    /// input does: the low `nbits` of `bits`, lowest first.
+    pub(super) const fn at_block(bits: u8, nbits: u32) -> Self {
+        let buf = (bits as BitBuf) & ((1 << nbits) - 1);
+        Resume {
+            at: Cursor {
+                bits: Bits { buf, left: nbits },
+                ..Cursor::START
+            },
             ..Resume::START
         }
     }
@@ -274,6 +294,12 @@ impl Resume {
     /// Whether it stopped because the input ran out.
     pub(super) fn needs_input(&self) -> bool {
         self.need_input
+    }
+
+    /// The bits held from the byte before [`in_pos`](Self::in_pos): at most
+    /// 7, unless implicit zero bytes were consumed.
+    pub(super) fn held_bits(&self) -> u32 {
+        self.at.bits.avail()
     }
 }
 
@@ -760,6 +786,9 @@ fn copy_match_slow(output: &mut [u8], dst: usize, offset: usize, length: usize) 
 /// stream, so instead of reading past its end (as implicit zero bytes) the
 /// decode stops at the last symbol or block boundary it could fully decode.
 ///
+/// With `RESUMABLE` and [`Resume::stop_at_block`], it also stops after each
+/// block but the last, with [`Resume::block_end`] set.
+///
 /// Building with `RUSTFLAGS="--cfg sirocco_no_bmi2"` skips the BMI2 loops,
 /// so benchmarks can time the default loop on a CPU that has BMI2.
 #[inline]
@@ -866,6 +895,7 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
     let resume = if RESUMABLE { resume } else { None };
     let out_len = if WRITE { output.len() } else { out_len };
     let more_input = RESUMABLE && more_input;
+    let stop_at_block = RESUMABLE && resume.is_some_and(|r| r.stop_at_block);
     let mut c = resume.map_or(Cursor::START, |r| r.at);
     assert!(c.in_pos <= input.len() && c.out_pos <= out_len);
     let mut resume_in_block = resume.and_then(|r| r.in_block);
@@ -937,6 +967,21 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
             }
             return Err(BadData);
         }};
+    }
+
+    // At the end of a block but the last: stops if asked to.
+    macro_rules! block_end {
+        () => {
+            if stop_at_block {
+                if c.consumed_overread() {
+                    truncated!();
+                }
+                return Ok(Status::Full(Resume {
+                    block_end: true,
+                    ..Resume::new(c, None, false)
+                }));
+            }
+        };
     }
 
     // Refills to at least CONSUMABLE_NBITS consumable bits, reading zeroes
@@ -1112,6 +1157,7 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
                         if is_final_block {
                             break;
                         }
+                        block_end!();
                         continue;
                     }
                     // Short of input or room: copied below.
@@ -1153,6 +1199,7 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
             if is_final_block {
                 break;
             }
+            block_end!();
             continue;
         }
 
@@ -1284,6 +1331,7 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
         if is_final_block {
             break;
         }
+        block_end!();
     }
 
     // That was the last block. If any implicit zero bytes were consumed (not

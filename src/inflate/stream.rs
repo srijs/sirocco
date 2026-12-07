@@ -29,6 +29,7 @@ enum Step {
     NeedInput,
     Full,
     Done,
+    BlockEnd,
 }
 
 /// What [`Core::run`] did.
@@ -39,6 +40,7 @@ pub(super) struct Run {
     pub(super) done: bool,
     /// Stopped because the buffer is full.
     pub(super) full: bool,
+    pub(super) block_end: bool,
 }
 
 /// Why [`Core::steps`] stopped.
@@ -47,6 +49,7 @@ enum Stop {
     Done,
     NeedInput,
     Full,
+    BlockEnd,
 }
 
 /// One stream's state. With `WRITE` it decodes into the caller's buffer;
@@ -75,6 +78,8 @@ pub(super) struct Core<const WRITE: bool> {
     /// Without `WRITE`, the most output a stream may have. Kept across
     /// streams.
     max_len: Option<u64>,
+    /// Stop at the end of each block but the last. Kept across streams.
+    stop_at_block: bool,
 }
 
 impl<const WRITE: bool> Core<WRITE> {
@@ -95,6 +100,7 @@ impl<const WRITE: bool> Core<WRITE> {
             total_in: 0,
             total_out: 0,
             max_len: None,
+            stop_at_block: false,
         }
     }
 
@@ -157,6 +163,7 @@ impl<const WRITE: bool> Core<WRITE> {
                     start,
                     done,
                     full: stop == Stop::Full,
+                    block_end: stop == Stop::BlockEnd,
                 })
             }
             Err(e) => {
@@ -200,7 +207,8 @@ impl<const WRITE: bool> Core<WRITE> {
     /// Whether [`run_whole`](Self::run_whole) applies: nothing of this
     /// stream read yet, or the last one is done.
     fn can_run_whole(&self) -> bool {
-        self.stage == Stage::Done || (self.stage == Stage::Header && self.total_in == 0)
+        !self.stop_at_block
+            && (self.stage == Stage::Done || (self.stage == Stage::Header && self.total_in == 0))
     }
 
     /// [`run`](Self::run) for a whole stream in `input`, with the one-shot
@@ -257,6 +265,7 @@ impl<const WRITE: bool> Core<WRITE> {
             start: 0,
             done: true,
             full: false,
+            block_end: false,
         })
     }
 
@@ -277,6 +286,7 @@ impl<const WRITE: bool> Core<WRITE> {
             start: 0,
             done: false,
             full: WRITE,
+            block_end: false,
         }
     }
 
@@ -303,6 +313,7 @@ impl<const WRITE: bool> Core<WRITE> {
                         Step::Continue => {}
                         Step::NeedInput => return need_input(end),
                         Step::Full => return Ok(Stop::Full),
+                        Step::BlockEnd => return Ok(Stop::BlockEnd),
                         Step::Done => self.stage = Stage::Trailer,
                     }
                 }
@@ -337,11 +348,12 @@ impl<const WRITE: bool> Core<WRITE> {
 
         if self.carry_len == 0 {
             let rest = &input[*ip..];
-            let r = if fresh && end {
+            let r = if fresh && end && !self.stop_at_block {
                 // All input is here: the one-shot loop.
                 decode::run::<false, WRITE>(&mut self.tables, rest, buf, out_len, None, false)?
             } else {
                 self.resume.rebase(self.pos);
+                self.resume.stop_at_block = self.stop_at_block;
                 let resume = &self.resume;
                 decode::run::<true, WRITE>(
                     &mut self.tables,
@@ -374,7 +386,11 @@ impl<const WRITE: bool> Core<WRITE> {
                         Step::NeedInput
                     } else {
                         *ip += pos;
-                        Self::full()
+                        if self.resume.block_end {
+                            Step::BlockEnd
+                        } else {
+                            Self::full()
+                        }
                     }
                 }
             });
@@ -389,6 +405,7 @@ impl<const WRITE: bool> Core<WRITE> {
         self.carry_len = old + take;
         let more = !end || take < rest.len();
         self.resume.rebase(self.pos);
+        self.resume.stop_at_block = self.stop_at_block;
         let r = decode::run::<true, WRITE>(
             &mut self.tables,
             &self.carry[..self.carry_len],
@@ -427,6 +444,8 @@ impl<const WRITE: bool> Core<WRITE> {
                     if needs_input {
                         // Past the carry: go on from `input`.
                         Step::Continue
+                    } else if self.resume.block_end {
+                        Step::BlockEnd
                     } else {
                         Self::full()
                     }
@@ -650,6 +669,10 @@ pub struct Progress<'b> {
     /// The buffer is full and the stream may need more room: grow it, or
     /// call [`Decoder::make_room`], before the next call.
     pub full: bool,
+    /// Stopped at the end of a block, as
+    /// [`set_stop_at_block_end`](Decoder::set_stop_at_block_end) asks. The
+    /// buffer may be [full](Self::full) too.
+    pub block_end: bool,
 }
 
 impl Decoder {
@@ -706,7 +729,75 @@ impl Decoder {
             output: &buf[r.start..core.pos],
             done: r.done,
             full: core.stage == Stage::Body && core.pos == buf.len(),
+            block_end: r.block_end,
         })
+    }
+
+    /// Starts a raw DEFLATE stream partway through, at a block, as zlib's
+    /// `inflateSetDictionary` and `inflatePrime` do; see
+    /// [`set_stop_at_block_end`](Self::set_stop_at_block_end) for an example.
+    ///
+    /// The next call's buffer must start with `history` bytes of the output
+    /// before the block (the last 32 KiB or more, or all of it), which
+    /// matches copy from. The block starts `nbits` (0 to 7) before the input:
+    /// the low `nbits` of `bits`, lowest first. [`total_in`](Self::total_in)
+    /// and [`total_out`](Self::total_out) count from here.
+    ///
+    /// # Panics
+    ///
+    /// If the format isn't [`Format::Deflate`], or `nbits` is over 7.
+    pub fn start_at_block(&mut self, history: usize, bits: u8, nbits: u32) {
+        let core = &mut self.core;
+        assert!(
+            core.format == Format::Deflate,
+            "start_at_block needs raw DEFLATE"
+        );
+        assert!(nbits <= 7, "start_at_block takes at most 7 bits");
+        core.restart();
+        core.stage = Stage::Body;
+        // The one-shot loop writes from the start of the buffer.
+        core.fresh = false;
+        core.resume = Resume::at_block(bits, nbits);
+        core.pos = history;
+    }
+
+    /// Makes each [`decompress`](Self::decompress) call stop at the end of
+    /// a block but the last, with [`Progress::block_end`] set, as zlib's
+    /// `Z_BLOCK` does. Holds until set again.
+    ///
+    /// ```
+    /// use sirocco::{inflate::Decoder, Format};
+    ///
+    /// // Two fixed Huffman blocks: "abc", then a match of it.
+    /// let stream = [0x4a, 0x4c, 0x4a, 0x06, 0x0c, 0x88, 0x00];
+    /// let mut d = Decoder::new(Format::Deflate);
+    /// d.set_stop_at_block_end(true);
+    /// let mut buf = [0; 6];
+    /// let p = d.decompress(&stream, &mut buf, true)?;
+    /// assert!(p.block_end && p.output == b"abc");
+    /// // The second block starts at bit 34: 2 bits into byte 4.
+    /// assert_eq!(d.total_in() * 8 - u64::from(d.unused_bits()), 34);
+    ///
+    /// // A new decoder can start there, given the output before it.
+    /// let mut d = Decoder::new(Format::Deflate);
+    /// d.start_at_block(3, stream[4] >> 2, 6);
+    /// let p = d.decompress(&stream[5..], &mut buf, true)?;
+    /// assert!(p.done && p.output == b"abc");
+    /// # Ok::<(), sirocco::inflate::Error>(())
+    /// ```
+    pub fn set_stop_at_block_end(&mut self, stop: bool) {
+        self.core.stop_at_block = stop;
+    }
+
+    /// After a [block end](Progress::block_end), the bits of the last input
+    /// byte used that belong to the next block (0 to 7): it starts
+    /// `total_in() * 8 - unused_bits()` bits into the input.
+    #[must_use]
+    pub fn unused_bits(&self) -> u32 {
+        // The carry is empty at a block end: it only holds a cut-off
+        // symbol's input, which the block's end comes after.
+        debug_assert!(!self.core.resume.block_end || self.core.carry_len == 0);
+        self.core.resume.held_bits()
     }
 
     /// Makes room in `buf` by moving the last 32 KiB of output to the front,
