@@ -9,6 +9,13 @@
 
 use super::tables::*;
 use super::Error;
+use copy::{copy_match, copy_match_slow};
+#[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2"), feature = "std"))]
+use symbol_loop::symbol_loop_bmi2;
+use symbol_loop::symbol_loop_default;
+
+mod copy;
+mod symbol_loop;
 
 type BitBuf = usize;
 
@@ -43,32 +50,11 @@ const fn can_consume_and_then_preload(consume: u32, preload: u32) -> bool {
 /// write three bytes.)
 pub(super) const FASTLOOP_MAX_BYTES_WRITTEN: usize = 2 + MAX_MATCH_LEN + (5 * WORDBYTES) - 1;
 
-/// Output bytes that the tail fastloop needs ahead of it to start an
-/// iteration: room for the three literals it may write. It checks that each
-/// match fits as it comes up.
-const TAIL_MIN_OUT_ROOM: usize = 3;
-
 /// Worst-case input bytes read per fastloop iteration, including the word
 /// that a branchless refill reads past `in_next`.
 const FASTLOOP_MAX_BYTES_READ: usize =
     (MAX_BITSLEFT + (2 * LITLEN_TABLEBITS) + LENGTH_MAXBITS + OFFSET_MAXBITS).div_ceil(8) as usize
         + WORDBYTES;
-
-/// Whether the fastloop decodes up to two extra literals per iteration.
-/// True on 64-bit targets.
-const EXTRA_LITERALS: bool =
-    can_consume_and_then_preload(2 * LITLEN_TABLEBITS + LENGTH_MAXBITS, OFFSET_TABLEBITS)
-        && can_consume_and_then_preload(
-            2 * LITLEN_TABLEBITS + MAX_LITLEN_CODEWORD_LEN,
-            LITLEN_TABLEBITS,
-        );
-
-/// The longest offset that can need a refill before the next litlen preload.
-const OFFSET_MAX_REFILL_BITS: u32 = if OFFSET_MAXBITS - OFFSET_TABLEBITS > OFFSET_MAXFASTBITS {
-    OFFSET_MAXBITS - OFFSET_TABLEBITS
-} else {
-    OFFSET_MAXFASTBITS
-};
 
 const DEFLATE_BLOCKTYPE_UNCOMPRESSED: BitBuf = 0;
 const DEFLATE_BLOCKTYPE_STATIC_HUFFMAN: BitBuf = 1;
@@ -287,7 +273,7 @@ pub(super) enum Status {
     Full(Resume),
 }
 
-/// Why [`fastloop`] returned.
+/// Why the fastloop returned.
 enum FastExit {
     /// The input or output is too near its end to continue safely.
     Margin,
@@ -322,7 +308,7 @@ const FASTLOOP_IN_WINDOW: usize = if FASTLOOP_MAX_BYTES_READ > 4 * (WORDBYTES - 
     4 * (WORDBYTES - 1) + WORDBYTES
 };
 
-/// The decoder state that [`fastloop`] runs on: a position in an input and
+/// The decoder state that [`symbol_loop`] runs on: a position in an input and
 /// an output buffer.
 struct FastState<'a> {
     input: &'a [u8],
@@ -354,387 +340,6 @@ impl<'a> FastState<'a> {
         c.in_pos = self.in_pos;
         c.out_pos = self.out_pos;
         c.bits = self.bits;
-    }
-}
-
-/// Decodes the symbols of a Huffman block for as long as the input and
-/// output are far enough from their ends that each iteration can work in
-/// fixed-size windows of them, which spares it most bounds checks. This is
-/// where nearly all the time goes, and it needs nothing from the callers'
-/// variants: it never pauses, and it can't read past the end of the input.
-/// The bit buffer is refilled and the next litlen entry preloaded before
-/// each iteration to hide latency.
-///
-/// With `TAIL`, it runs to within a few bytes of the end of the output
-/// instead of a whole match's worth, copies matches without overrunning
-/// them, and stops before one that doesn't fit. That variant finishes the
-/// output after the main one stops, and decodes small outputs (such as most
-/// git objects) whole.
-///
-/// `t`'s litlen and offset tables must be built for the current block, or
-/// the output is garbage.
-#[inline(always)]
-fn fastloop<const WRITE: bool, const TAIL: bool>(t: &Tables, s: &mut FastState<'_>) -> FastExit {
-    let FastState {
-        input,
-        ref mut output,
-        out_len,
-        in_pos,
-        mut out_pos,
-        mut bits,
-    } = *s;
-    let mut saved_bitbuf: BitBuf;
-    let mut entry: u32;
-    // The main variant runs only on tables of the full width (see
-    // `Tables::widen_litlen`), so its mask is a constant, which spares it a
-    // register: without that, x86-64 spilled more in the loop. The tail
-    // variant takes the table's own.
-    let litlen_tablemask = if TAIL {
-        t.litlen_mask()
-    } else {
-        bitmask(LITLEN_TABLEBITS) as usize
-    };
-    // The input not yet refilled from.
-    let mut rest = &input[in_pos..];
-
-    macro_rules! refill {
-        () => {
-            let held = bits.refill(BitBuf::from_le_bytes(*rest.first_chunk().unwrap()));
-            rest = &rest[WORDBYTES - 1 - held..];
-        };
-    }
-
-    // Writes the literal of the literal entry `$e`.
-    macro_rules! write_literal {
-        ($e:expr) => {
-            let e: u32 = $e;
-            if WRITE {
-                output[out_pos] = (e >> 8) as u8;
-            }
-            out_pos += 1;
-        };
-    }
-
-    let exit = 'done: {
-        // Taken from `output` itself when writing, so that the compiler can
-        // see the stores are in bounds.
-        let out_len = if WRITE { output.len() } else { out_len };
-        let margin = if TAIL {
-            TAIL_MIN_OUT_ROOM - 1
-        } else {
-            FASTLOOP_MAX_BYTES_WRITTEN
-        };
-        let Some(out_end) = out_len.checked_sub(margin) else {
-            break 'done FastExit::Margin;
-        };
-        if rest.len() < FASTLOOP_IN_WINDOW || out_pos >= out_end {
-            break 'done FastExit::Margin;
-        }
-        debug_assert!(
-            TAIL || t.litlen_mask() == litlen_tablemask,
-            "a narrow table in the main fastloop"
-        );
-        refill!();
-        entry = t.litlen[bits.buf & litlen_tablemask];
-        loop {
-            // Room for all that an iteration reads and writes. Besides
-            // keeping clear of the buffers' ends, this lets the compiler
-            // drop the bounds checks on refills and literal stores.
-            if rest.len() < FASTLOOP_IN_WINDOW || out_pos >= out_end {
-                break 'done FastExit::Margin;
-            }
-            'next: {
-                // Consume the litlen entry, keeping the original bits
-                // in case extra length bits must be extracted.
-                saved_bitbuf = bits.buf;
-                bits.consume_entry(entry);
-
-                if entry & HUFFDEC_LITERAL != 0 {
-                    // A literal that needed no subtable. On 64-bit,
-                    // decode up to two more right away.
-                    if EXTRA_LITERALS {
-                        // Up to three literals, written to `run`.
-                        // Without writes, a scratch array that the
-                        // compiler removes.
-                        let mut scratch = [0; 3];
-                        let run: &mut [u8; 3] = if WRITE {
-                            output[out_pos..].first_chunk_mut().unwrap()
-                        } else {
-                            &mut scratch
-                        };
-                        let mut n = 0;
-                        macro_rules! write_literal {
-                            ($e:expr) => {
-                                let e: u32 = $e;
-                                run[n] = (e >> 8) as u8;
-                                n += 1;
-                            };
-                        }
-                        let lit = entry;
-                        entry = t.litlen[bits.buf & litlen_tablemask];
-                        saved_bitbuf = bits.buf;
-                        bits.consume_entry(entry);
-                        write_literal!(lit);
-                        if entry & HUFFDEC_LITERAL != 0 {
-                            let lit = entry;
-                            entry = t.litlen[bits.buf & litlen_tablemask];
-                            saved_bitbuf = bits.buf;
-                            bits.consume_entry(entry);
-                            write_literal!(lit);
-                            if entry & HUFFDEC_LITERAL != 0 {
-                                // In lieu of the primary item, so it
-                                // doesn't count as an extra.
-                                let lit = entry;
-                                entry = t.litlen[bits.buf & litlen_tablemask];
-                                refill!();
-                                write_literal!(lit);
-                                out_pos += n;
-                                break 'next;
-                            }
-                        }
-                        out_pos += n;
-                    } else {
-                        const _: () = assert!(can_consume_and_then_preload(
-                            LITLEN_TABLEBITS,
-                            LITLEN_TABLEBITS
-                        ));
-                        let lit = entry;
-                        entry = t.litlen[bits.buf & litlen_tablemask];
-                        refill!();
-                        write_literal!(lit);
-                        break 'next;
-                    }
-                }
-
-                // Not a literal: a length, a subtable pointer, or end
-                // of block.
-                if TAIL
-                    && (entry & HUFFDEC_SUBTABLE_POINTER != 0
-                        || (entry & HUFFDEC_EXCEPTIONAL == 0
-                            && entry_value(entry, saved_bitbuf) > out_len - out_pos))
-                {
-                    // A match that doesn't fit (or that needs a subtable,
-                    // which is rare) goes to the generic loop, which can
-                    // pause or fail cleanly before it. Nothing since the
-                    // entry was consumed, so put its bits back.
-                    bits.unconsume_entry(saved_bitbuf, entry);
-                    break 'done FastExit::Margin;
-                }
-                if entry & HUFFDEC_EXCEPTIONAL != 0 {
-                    if entry & HUFFDEC_END_OF_BLOCK != 0 {
-                        // Or an invalid symbol, which only the static code
-                        // and incomplete codes (of 1-bit codewords) have, so
-                        // never from a subtable.
-                        break 'done if entry & HUFFDEC_INVALID != 0 {
-                            FastExit::BadData
-                        } else {
-                            FastExit::EndOfBlock
-                        };
-                    }
-
-                    // Subtable pointer. The subtable entry may be a
-                    // literal, a length or end of block.
-                    entry = t.litlen[bits.subtable_index(entry)];
-                    saved_bitbuf = bits.buf;
-                    bits.consume_entry(entry);
-
-                    if !can_consume_and_then_preload(MAX_LITLEN_CODEWORD_LEN, LITLEN_TABLEBITS)
-                        || !can_consume_and_then_preload(LENGTH_MAXBITS, OFFSET_TABLEBITS)
-                    {
-                        refill!();
-                    }
-                    if entry & HUFFDEC_LITERAL != 0 {
-                        let lit = entry;
-                        entry = t.litlen[bits.buf & litlen_tablemask];
-                        refill!();
-                        write_literal!(lit);
-                        break 'next;
-                    }
-                    if entry & HUFFDEC_END_OF_BLOCK != 0 {
-                        break 'done FastExit::EndOfBlock;
-                    }
-                }
-
-                // Match length: base from the entry plus extra bits,
-                // which were already consumed along with the entry.
-                let length = entry_value(entry, saved_bitbuf);
-
-                // Match offset. Enough bits are preloadable to look up
-                // the offset entry; a refill may be needed before
-                // consuming it.
-                const _: () = assert!(can_consume_and_then_preload(
-                    LENGTH_MAXFASTBITS,
-                    OFFSET_TABLEBITS
-                ));
-                entry = t.offset[bits.peek(OFFSET_TABLEBITS)];
-                if can_consume_and_then_preload(OFFSET_MAXBITS, LITLEN_TABLEBITS) {
-                    // 64-bit: at most one refill, then the whole
-                    // offset plus the next litlen preload fit.
-                    if entry & HUFFDEC_EXCEPTIONAL != 0 {
-                        if bits.avail() < OFFSET_MAXBITS + LITLEN_TABLEBITS - PRELOAD_SLACK {
-                            refill!();
-                        }
-                        bits.consume(OFFSET_TABLEBITS);
-                        entry = t.offset[bits.subtable_index(entry)];
-                    } else if bits.avail() < OFFSET_MAXFASTBITS + LITLEN_TABLEBITS - PRELOAD_SLACK {
-                        refill!();
-                    }
-                } else {
-                    // 32-bit.
-                    refill!();
-                    if entry & HUFFDEC_EXCEPTIONAL != 0 {
-                        bits.consume(OFFSET_TABLEBITS);
-                        entry = t.offset[bits.subtable_index(entry)];
-                        refill!();
-                        const _: () = assert!(can_consume(OFFSET_MAXBITS - OFFSET_TABLEBITS));
-                    } else {
-                        const _: () = assert!(can_consume(OFFSET_MAXFASTBITS));
-                    }
-                }
-                saved_bitbuf = bits.buf;
-                bits.consume_entry(entry);
-                let offset = entry_value(entry, saved_bitbuf);
-
-                // Validate the offset; needed even in the fastloop.
-                if bad_offset::<WRITE>(offset, out_pos) {
-                    break 'done FastExit::BadData;
-                }
-
-                // Refill and preload the next litlen entry before
-                // copying, so their latency overlaps the copy.
-                if !can_consume_and_then_preload(OFFSET_MAX_REFILL_BITS, LITLEN_TABLEBITS)
-                    && bits.avail() < LITLEN_TABLEBITS - PRELOAD_SLACK
-                {
-                    refill!();
-                }
-                entry = t.litlen[bits.buf & litlen_tablemask];
-                refill!();
-
-                if WRITE {
-                    if TAIL {
-                        // It fits, as checked above, but maybe without room
-                        // to spare.
-                        copy_match_slow(output, out_pos, offset, length);
-                    } else {
-                        copy_match(output, out_pos, offset, length);
-                    }
-                }
-                out_pos += length;
-            }
-        }
-    };
-    (s.in_pos, s.out_pos, s.bits) = (input.len() - rest.len(), out_pos, bits);
-    exit
-}
-
-/// Output bytes from the start of a match that copying it may touch: the
-/// longest match, rounded up to whole chunks of 5 words.
-const MATCH_SPAN: usize = MAX_MATCH_LEN + 5 * WORDBYTES - 1;
-
-/// Copies the `length`-byte match at `offset` back to `output[dst..]`, a
-/// word at a time, unconditionally copying 5 words first since that covers
-/// most matches. It may write up to `5 * WORDBYTES - 1` bytes past the match.
-#[inline(always)]
-fn copy_match(output: &mut [u8], dst: usize, offset: usize, length: usize) {
-    // A no-op for valid lengths, but it tells the compiler how far the
-    // copy can reach, so it needs no bounds checks within `w`.
-    let length = length.min(MAX_MATCH_LEN);
-    // The match's source followed by its destination.
-    let w = &mut output[dst - offset..dst + MATCH_SPAN];
-    let mut i = 0;
-    macro_rules! copy_word {
-        ($k:expr) => {
-            let x = *w[i + $k..].first_chunk::<WORDBYTES>().unwrap();
-            *w[offset + i + $k..].first_chunk_mut().unwrap() = x;
-        };
-    }
-    if offset >= WORDBYTES {
-        loop {
-            for k in 0..5 {
-                copy_word!(k * WORDBYTES);
-            }
-            i += 5 * WORDBYTES;
-            if i >= length {
-                break;
-            }
-        }
-    } else if offset == 1 {
-        // A run of the previous byte. Keep it a multiple of 16 bytes so
-        // it vectorizes.
-        let b = w[0];
-        loop {
-            w[1 + i..][..4 * WORDBYTES].fill(b);
-            i += 4 * WORDBYTES;
-            if i >= length {
-                break;
-            }
-        }
-    } else {
-        // A pattern of 2 to 7 bytes. Copied word by word, each load would
-        // wait for the store before it, and loading the pattern back from
-        // the destination would wait on stores it can't be forwarded from.
-        // So the pattern is built in a register from one load of the source:
-        // its first `offset` bytes, repeated by a multiply with a one every
-        // `offset` bytes (they don't overlap, so nothing carries). Then it is
-        // stored on and on, as many whole periods further each time as fit
-        // in its 16 bytes.
-        let v = u64::from_le_bytes(*w.first_chunk().unwrap());
-        let period = u128::from(v & (u64::MAX >> (64 - 8 * offset)));
-        let pattern = period.wrapping_mul(REPEAT[offset & 7]).to_le_bytes();
-        let step = usize::from(PATTERN_STEP[offset & 7]);
-        // One array for all the stores, so that they need no bounds checks:
-        // `i < length <= MAX_MATCH_LEN`.
-        let out: &mut [u8; MAX_MATCH_LEN + 16] = w[offset..].first_chunk_mut().unwrap();
-        loop {
-            *out[i..].first_chunk_mut().unwrap() = pattern;
-            i += step;
-            if i >= length {
-                break;
-            }
-        }
-    }
-}
-
-/// For a period of `p` bytes (2 to 7), a one at every `p`-th byte of 16.
-const REPEAT: [u128; 8] = {
-    let mut r = [0; 8];
-    let mut p = 2;
-    while p < 8 {
-        let mut k = 0;
-        while k < 16 {
-            r[p] |= 1 << (8 * k);
-            k += p;
-        }
-        p += 1;
-    }
-    r
-};
-
-/// For a period of `p` bytes (2 to 7), the whole periods in 16 bytes:
-/// `16 / p * p`, without a division.
-const PATTERN_STEP: [u8; 8] = [16, 16, 16, 15, 16, 15, 12, 14];
-
-/// Copies the `length`-byte match at `offset` back to `output[dst..]`
-/// without writing past it.
-#[inline(always)]
-fn copy_match_slow(output: &mut [u8], dst: usize, offset: usize, length: usize) {
-    if length <= 16 {
-        // Most matches are short, and a byte loop is cheaper than a
-        // `memmove` call for them.
-        for i in dst..dst + length {
-            output[i] = output[i - offset];
-        }
-        return;
-    }
-    // The bytes from `src` repeat with period `offset`, so each pass can
-    // copy everything written so far, which doubles the span each time.
-    let src = dst - offset;
-    let end = dst + length;
-    let mut pos = dst;
-    while pos < end {
-        let n = (pos - src).min(end - pos);
-        output.copy_within(src..src + n, pos);
-        pos += n;
     }
 }
 
@@ -789,22 +394,12 @@ pub(super) fn run<const RESUMABLE: bool, const WRITE: bool>(
         more_input,
         |t, s, tail| {
             if WRITE && tail {
-                fastloop_default::<WRITE, true>(t, s)
+                symbol_loop_default::<WRITE, true>(t, s)
             } else {
-                fastloop_default::<WRITE, false>(t, s)
+                symbol_loop_default::<WRITE, false>(t, s)
             }
         },
     )
-}
-
-/// The one compiled copy of each fastloop variant without BMI2, shared by
-/// the one-shot and resumable decode loops.
-#[inline(never)]
-fn fastloop_default<const WRITE: bool, const TAIL: bool>(
-    t: &Tables,
-    s: &mut FastState<'_>,
-) -> FastExit {
-    fastloop::<WRITE, TAIL>(t, s)
 }
 
 /// [`run`] compiled with BMI2, which turns the variable-width bit extractions
@@ -820,7 +415,7 @@ fn run_bmi2<const RESUMABLE: bool, const WRITE: bool>(
     more_input: bool,
 ) -> Result<Status, Error> {
     // The closure inherits BMI2 from this function, so it can call
-    // `fastloop_bmi2` safely.
+    // `symbol_loop_bmi2` safely.
     decompress::<RESUMABLE, WRITE>(
         t,
         input,
@@ -830,23 +425,12 @@ fn run_bmi2<const RESUMABLE: bool, const WRITE: bool>(
         more_input,
         |t, s, tail| {
             if WRITE && tail {
-                fastloop_bmi2::<WRITE, true>(t, s)
+                symbol_loop_bmi2::<WRITE, true>(t, s)
             } else {
-                fastloop_bmi2::<WRITE, false>(t, s)
+                symbol_loop_bmi2::<WRITE, false>(t, s)
             }
         },
     )
-}
-
-/// The fastloop compiled with BMI2, shared like [`fastloop_default`].
-#[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2"), feature = "std"))]
-#[target_feature(enable = "bmi2")]
-#[inline(never)]
-fn fastloop_bmi2<const WRITE: bool, const TAIL: bool>(
-    t: &Tables,
-    s: &mut FastState<'_>,
-) -> FastExit {
-    fastloop::<WRITE, TAIL>(t, s)
 }
 
 /// The decoder behind [`run`], given the compiled `fastloop` to call, which
@@ -1295,50 +879,4 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
     }
     c.align_to_byte();
     Ok(Status::Done(c.in_pos, c.out_pos))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::vec::Vec;
-
-    /// Checks `copy` against a byte-by-byte copy, at every offset where the
-    /// copies work differently (a byte, a pattern of 2 to 7, words that
-    /// overlap their source or not) and every length, with `room` bytes of
-    /// buffer after the match. With `overruns`, `copy` may write into them.
-    fn check_against_byte_copy(
-        copy: fn(&mut [u8], usize, usize, usize),
-        room: usize,
-        overruns: bool,
-    ) {
-        let start: Vec<u8> = (0..300u32).map(|i| (i * 7 + 3) as u8).collect();
-        for offset in 1..=70 {
-            for length in 3..=MAX_MATCH_LEN {
-                let dst = 100;
-                let mut want = start.clone();
-                want.resize(dst + length + room, 0);
-                let mut got = want.clone();
-                for i in dst..dst + length {
-                    want[i] = want[i - offset];
-                }
-                copy(&mut got, dst, offset, length);
-                let checked = if overruns { dst + length } else { want.len() };
-                assert_eq!(
-                    got[..checked],
-                    want[..checked],
-                    "offset {offset}, length {length}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn copy_match_matches_byte_copy() {
-        check_against_byte_copy(copy_match, MATCH_SPAN, true);
-    }
-
-    #[test]
-    fn copy_match_slow_matches_byte_copy() {
-        check_against_byte_copy(copy_match_slow, 8, false);
-    }
 }
