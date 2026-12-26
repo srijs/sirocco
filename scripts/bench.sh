@@ -80,6 +80,11 @@ layout_flags=(
 [ "$orders" = 1 ] || [ "$orders" = 2 ] || { echo "--orders must be 1 or 2" >&2; exit 1; }
 
 bench="$root/target/bench"
+# By default the suite looks for corpus/ next to its own source, which for the
+# swapped builds is a copy without one.
+if [ -z "${SIROCCO_CORPUS_DIR:-}" ] && [ -d "$root/corpus" ]; then
+  export SIROCCO_CORPUS_DIR="$root/corpus"
+fi
 new_rev="$(git -C "$root" rev-parse --short HEAD)$(git -C "$root" diff --quiet HEAD -- . || echo +dirty)"
 [ -n "$out" ] || out="$bench/results/$(date +%Y%m%d-%H%M%S)-$new_rev"
 mkdir -p "$out"
