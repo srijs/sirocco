@@ -3,6 +3,8 @@
 //! See libdeflate for the full rationale; the comments here cover the entry
 //! formats and the parts that differ.
 
+use super::decode::step_table::{StepTable, HAS_STEPS, STEPS_MIN_INPUT};
+
 /// Number of symbols in each DEFLATE code.
 pub(super) const NUM_PRECODE_SYMS: usize = 19;
 pub(super) const NUM_LITLEN_SYMS: usize = 288;
@@ -13,7 +15,7 @@ const MAX_NUM_SYMS: usize = NUM_LITLEN_SYMS;
 pub(super) const MAX_PRE_CODEWORD_LEN: u32 = 7;
 pub(super) const MAX_LITLEN_CODEWORD_LEN: u32 = 15;
 const MAX_OFFSET_CODEWORD_LEN: u32 = 15;
-const MAX_CODEWORD_LEN: usize = 15;
+pub(super) const MAX_CODEWORD_LEN: usize = 15;
 
 const MAX_EXTRA_LENGTH_BITS: u32 = 5;
 const MAX_EXTRA_OFFSET_BITS: u32 = 13;
@@ -27,12 +29,12 @@ const MAX_LENS_OVERRUN: usize = 137;
 /// computed with zlib's `enough` utility.
 pub(super) const PRECODE_TABLEBITS: u32 = 7;
 const PRECODE_ENOUGH: usize = 128;
-/// The litlen main table's most bits (as libdeflate's).
-pub(super) const LITLEN_TABLEBITS: u32 = 11;
-// A bound rather than zlib's exact `enough`: the main table, and at most one
-// subtable of at most 2^(15 - LITLEN_TABLEBITS) entries per symbol.
-const LITLEN_ENOUGH: usize =
-    (1 << LITLEN_TABLEBITS) + NUM_LITLEN_SYMS * (1 << (MAX_LITLEN_CODEWORD_LEN - LITLEN_TABLEBITS));
+/// The litlen main table's most bits: one fewer than libdeflate's, for a table
+/// little more than half the size.
+pub(super) const LITLEN_TABLEBITS: u32 = 10;
+/// The most entries that any valid code needs, subtables included: zlib's
+/// `enough 288 10 15`.
+const LITLEN_ENOUGH: usize = 1334;
 pub(super) const OFFSET_TABLEBITS: u32 = 8;
 const OFFSET_ENOUGH: usize = 402;
 
@@ -108,7 +110,7 @@ static PRECODE_DECODE_RESULTS: [u32; NUM_PRECODE_SYMS] = {
 /// The low byte is always the number of bits to consume, so the decoder can
 /// do `bitsleft -= entry`; the high bits of `bitsleft` are allowed to hold
 /// garbage.
-static LITLEN_DECODE_RESULTS: [u32; NUM_LITLEN_SYMS] = {
+pub(super) static LITLEN_DECODE_RESULTS: [u32; NUM_LITLEN_SYMS] = {
     // Base and extra bits of length symbols 257 - 285.
     const BASE: [u32; 29] = [
         3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
@@ -154,7 +156,7 @@ static LITLEN_DECODE_RESULTS: [u32; NUM_LITLEN_SYMS] = {
 ///     Bit 11-8:   number of subtable bits
 ///     Bit 3-0:    number of main table bits
 /// ```
-static OFFSET_DECODE_RESULTS: [u32; NUM_OFFSET_SYMS] = {
+pub(super) static OFFSET_DECODE_RESULTS: [u32; NUM_OFFSET_SYMS] = {
     // Base and extra bits of offset symbols 0 - 31. 30 and 31 are invalid.
     // Only the static code has codewords for them, and an incomplete code's
     // missing codewords decode to 30 (as for litlen 286 and 287). Like zlib,
@@ -443,7 +445,8 @@ fn bsr32(v: u32) -> u32 {
 }
 
 /// The decode tables for the current block, and the scratch space to build
-/// them: about 13 KiB.
+/// them: about 9.5 KiB, and 20 KiB more for the step table on 64-bit
+/// targets.
 #[derive(Clone)]
 pub(super) struct Tables {
     /// The precode codeword lengths of a dynamic block header.
@@ -461,6 +464,16 @@ pub(super) struct Tables {
     /// the longest codeword needs, until
     /// [`widen_litlen`](Self::widen_litlen).
     litlen_bits: u32,
+    /// How many of `lens` are the last dynamic block's litlen lengths, and how
+    /// many after those its offset lengths.
+    num_litlen_syms: usize,
+    num_offset_syms: usize,
+    /// The input that the fastloops decoded of the current dynamic block so
+    /// far.
+    pub(super) block_input: usize,
+    /// Decodes whole steps of the current block, once
+    /// [`use_steps`](Self::use_steps) has built it.
+    pub(super) step_table: StepTable,
 }
 
 impl Tables {
@@ -475,6 +488,30 @@ impl Tables {
             self.litlen.copy_within(..n, n);
             self.litlen_bits += 1;
         }
+    }
+
+    /// Whether to decode the current block, of which there are `input` bytes or
+    /// a little more so far, with the step table, which is built then.
+    #[inline(always)]
+    pub(super) fn use_steps(&mut self, input: usize) -> bool {
+        // Not a static block: its codewords are so long that hardly any two
+        // fit in one step.
+        if !HAS_STEPS || self.static_loaded {
+            return false;
+        }
+        if !self.step_table.ready {
+            if input < STEPS_MIN_INPUT {
+                return false;
+            }
+            let (litlen_lens, offset_lens) = self.lens
+                [..self.num_litlen_syms + self.num_offset_syms]
+                .split_at(self.num_litlen_syms);
+            // The litlen table is the last that `build_dynamic` builds, so
+            // `sorted_syms` is still its.
+            self.step_table
+                .build(&self.sorted_syms, litlen_lens, offset_lens);
+        }
+        self.step_table.useful
     }
 
     /// The litlen main table's index mask. Its bits never exceed the widest
@@ -495,6 +532,10 @@ impl Tables {
             sorted_syms: [0; MAX_NUM_SYMS],
             static_loaded: false,
             litlen_bits: LITLEN_TABLEBITS,
+            num_litlen_syms: 0,
+            num_offset_syms: 0,
+            block_input: 0,
+            step_table: StepTable::new(),
         }
     }
 
@@ -514,6 +555,9 @@ impl Tables {
     #[inline(always)]
     pub(super) fn build_dynamic(&mut self, num_litlen_syms: usize, num_offset_syms: usize) -> bool {
         self.static_loaded = false;
+        self.step_table.ready = false;
+        self.block_input = 0;
+        (self.num_litlen_syms, self.num_offset_syms) = (num_litlen_syms, num_offset_syms);
         let (litlen_lens, offset_lens) =
             self.lens[..num_litlen_syms + num_offset_syms].split_at(num_litlen_syms);
         let (table, sorted) = (&mut self.litlen, &mut self.sorted_syms);

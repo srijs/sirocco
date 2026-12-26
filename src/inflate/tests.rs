@@ -402,6 +402,73 @@ fn a_preset_dictionary_is_its_own_error() {
     assert_fails(Format::Zlib, b"invalid zlib", Error::BadData);
 }
 
+/// Blocks big enough for the step table, cut off anywhere, on either side,
+/// or damaged, must do as other decoders.
+#[test]
+fn blocks_decode_the_same_up_to_their_ends() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rng = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 20) as usize
+    };
+    // Many literals with long codewords, or short ones, among matches of all
+    // lengths.
+    for (syms, max_len) in [(24, 30), (200, 258)] {
+        let mut data: Vec<u8> = Vec::new();
+        while data.len() < 3000 {
+            if data.len() > 40 && rng() % 6 == 0 {
+                let (len, offset) = (3 + rng() % (max_len - 2), 1 + rng() % data.len());
+                for _ in 0..len {
+                    data.push(data[data.len() - offset]);
+                }
+            } else {
+                data.push((rng() % syms).min(rng() % syms).min(rng() % syms) as u8);
+            }
+        }
+        let c = reference_compress(Format::Deflate, 6, &data);
+        let step = if cfg!(miri) { 97 } else { 1 };
+        for cut in (1..c.len()).step_by(step) {
+            assert_eq!(
+                one_shot(Format::Deflate, &c[..cut], data.len()),
+                Err(Error::Truncated),
+                "input cut off at {cut}"
+            );
+            // The two parts, with room to spare or just enough.
+            for len in [data.len(), 2 * data.len()] {
+                let mut buf = vec![0; len];
+                let mut d = Decoder::new(Format::Deflate);
+                let p = d.decompress(&c[..cut], &mut buf, false).unwrap();
+                let (used, n) = (p.consumed, p.output.len());
+                assert_eq!(p.output, &data[..n]);
+                let p = d.decompress(&c[used..], &mut buf, true).unwrap();
+                assert!(p.done);
+                assert_eq!(p.output, &data[n..], "input in two parts, from {cut}");
+            }
+        }
+        for len in (1..data.len()).step_by(step) {
+            let mut buf = vec![0; data.len()];
+            let mut d = Decoder::new(Format::Deflate);
+            let p = d.decompress(&c, &mut buf[..len], true).unwrap();
+            assert!(!p.done && p.full);
+            assert_eq!(p.output, &data[..len]);
+            let used = p.consumed;
+            let p = d.decompress(&c[used..], &mut buf, true).unwrap();
+            assert!(p.done);
+            assert_eq!(p.output, &data[len..], "output in two parts, from {len}");
+        }
+        for bit in (0..8 * c.len()).step_by(step) {
+            let mut bad = c.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            let limit = 1 << 16;
+            let want = miniz_oxide::inflate::decompress_to_vec_with_limit(&bad, limit).ok();
+            let got = one_shot(Format::Deflate, &bad, limit).ok();
+            assert_eq!(got.and_then(|(out, _)| out), want, "with bit {bit} flipped");
+        }
+    }
+}
+
 #[test]
 fn an_error_ends_the_stream() {
     let good = reference_compress(Format::Zlib, 6, b"good data");
@@ -1198,6 +1265,24 @@ proptest! {
         c[i] ^= 1 << bit;
         assert_resumed_errors_match(format, &c, data.len() + 5000);
     }
+
+    /// A scan finds the same streams bad as a decode.
+    #[test]
+    fn corrupt_input_scans_as_it_decodes(
+        data in data(),
+        level in 1..=10,
+        flip in any::<prop::sample::Index>(),
+        bit in 0u8..8,
+        in_sizes in in_sizes(),
+    ) {
+        let mut c = reference_compress(Format::Deflate, level, &data);
+        let i = flip.index(c.len());
+        c[i] ^= 1 << bit;
+        let max = data.len() + 5000;
+        let want = one_shot(Format::Deflate, &c, max)
+            .and_then(|(out, used)| Ok((out.ok_or(Error::InsufficientSpace)?.len() as u64, used)));
+        prop_assert_eq!(scan_limited(Format::Deflate, &c, &in_sizes, Some(max as u64)), want);
+    }
 }
 
 /// Input that runs out as the output fills up is truncated, as zlib.
@@ -1406,6 +1491,73 @@ fn literal_runs_decode_in_every_way() {
                         assert!(p.done);
                     }
                 }
+            }
+        }
+    }
+}
+
+/// A match that is a single step of the step table may reach back to the
+/// first byte of the output, but no further, nor past itself.
+#[test]
+fn steps_check_their_offsets() {
+    // 'a' to 'd' in 3 bits, the end of the block and lengths 3, 4 and 258 in
+    // 3 bits too, so that a length with any offset symbol is a step.
+    let mut litlen_lens = [0; 286];
+    for sym in [97, 98, 99, 100, 256, 257, 258, 285] {
+        litlen_lens[sym] = 3;
+    }
+    let offset_lens = complete_lens(30, 4);
+    let mut precode_lens = [0; 19];
+    for (sym, len) in [(0, 1), (3, 2), (4, 3), (5, 3)] {
+        precode_lens[sym] = len;
+    }
+    let offset_codes = canonical_codes(&offset_lens);
+    for before in [130usize, 200, 256] {
+        for offset in [1usize, 2, 3, 4, 129, 130, 131, 200, 201, 256, 257] {
+            let mut body: Vec<Codeword> = Vec::new();
+            let mut want = Vec::new();
+            for i in 0..before {
+                body.push(Codeword::Litlen(97 + i * i % 4));
+                want.push(97 + (i * i % 4) as u8);
+            }
+            // Offsets of 1 to 4 are symbols 0 to 3; 129 to 192 symbol 14 and
+            // 193 to 256 symbol 15, with 6 extra bits; 257 is symbol 16.
+            let (sym, extra, bits) = match offset {
+                1..=4 => (offset - 1, 0, 0),
+                129..=192 => (14, offset - 129, 6),
+                193..=256 => (15, offset - 193, 6),
+                _ => (16, 0, 7),
+            };
+            for (len_sym, length) in [(257, 3), (258, 4)] {
+                let mut body = body.clone();
+                let mut want = want.clone();
+                body.push(Codeword::Litlen(len_sym));
+                // Huffman codewords go in from their first bit, extra bits
+                // from their lowest.
+                body.push(Codeword::Raw(
+                    offset_codes[sym],
+                    u32::from(offset_lens[sym]),
+                ));
+                for i in 0..bits {
+                    body.push(Codeword::Raw((extra >> i & 1) as u32, 1));
+                }
+                body.push(Codeword::Litlen(98));
+                // Enough for the fastloops to get this far.
+                let tail = 1200;
+                body.resize(body.len() + tail, Codeword::Litlen(99));
+                body.push(Codeword::Litlen(256));
+                let c = dynamic_block_stream(&precode_lens, &litlen_lens, &offset_lens, &body);
+                let what = format!("offset {offset}, length {length} after {before}");
+                if offset > before {
+                    assert_rejected(&c, &[4096], &what);
+                    continue;
+                }
+                for _ in 0..length {
+                    want.push(want[want.len() - offset]);
+                }
+                want.push(98);
+                want.resize(want.len() + tail, 99);
+                assert_decodes(&c, &want, &what);
             }
         }
     }

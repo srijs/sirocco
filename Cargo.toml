@@ -9,7 +9,7 @@ repository.workspace = true
 readme = "README.md"
 keywords = ["deflate", "zlib", "gzip", "compression", "decompression"]
 categories = ["compression", "no-std"]
-include = ["/src", "/examples", "/LICENSE-MIT", "/LICENSE-APACHE", "/README.md"]
+include = ["/build.rs", "/src", "/examples", "/LICENSE-MIT", "/LICENSE-APACHE", "/README.md"]
 
 [package.metadata.docs.rs]
 all-features = true

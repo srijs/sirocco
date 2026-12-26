@@ -1,4 +1,5 @@
-//! The fastloop, which decodes one symbol at a time.
+//! The fastloop that decodes one symbol at a time, for small and static blocks
+//! and the end of the output, and for all blocks on 32-bit targets.
 
 use super::*;
 

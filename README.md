@@ -231,6 +231,10 @@ Much of sirocco is its own work, though:
   much faster than libdeflate on outputs of a few KiB and less.
 - **Safe Rust.** The decode loops were restructured so that the compiler can
   drop bounds checks, instead of translating libdeflate's pointer arithmetic.
+- **Whole steps per lookup.** For blocks of a few KiB and more on 64-bit
+  targets, a second table decodes two literals or a whole short match in one
+  lookup, and every step runs the same instructions. So there is no branch
+  between literals and matches to mispredict.
 - **Repetitive data.** Long matches in the slow decode loop are copied a span
   at a time rather than byte by byte, which turned a deficit against
   libdeflate on highly repetitive data on Apple M4 into a lead.

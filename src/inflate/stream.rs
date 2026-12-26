@@ -540,9 +540,9 @@ macro_rules! core_methods {
 /// [done](Progress::done) ran out of room. Make room and call again, or call
 /// [`reset`](Self::reset) to give up on it.
 ///
-/// It holds about 14 KiB inline and never allocates. Reuse it across
-/// streams (box it if stack is tight); once a stream is done, the next call
-/// starts a new one.
+/// It holds about 30 KiB inline (10 KiB on 32-bit targets) and never allocates.
+/// Reuse it across streams (box it if stack is tight); once a stream is done,
+/// the next call starts a new one.
 ///
 /// ```
 /// use sirocco::{inflate::Decoder, Format};
@@ -654,6 +654,8 @@ pub struct Progress<'b> {
 
 impl Decoder {
     /// Creates a decoder for `format`.
+    // Inlined so that boxing a new one doesn't take room for it on the stack.
+    #[inline]
     #[must_use]
     pub const fn new(format: Format) -> Self {
         Decoder {
@@ -773,6 +775,8 @@ pub struct Lengths {
 
 impl Scanner {
     /// Creates a scanner for `format`.
+    // Inlined so that boxing a new one doesn't take room for it on the stack.
+    #[inline]
     #[must_use]
     pub const fn new(format: Format) -> Self {
         Scanner {

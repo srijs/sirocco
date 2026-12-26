@@ -6,15 +6,23 @@
 //! them with few bounds checks, and a generic loop for the tail and the
 //! block headers. See libdeflate's `deflate_decompress.c` for the full
 //! derivation of the bit-budget constants below.
+//!
+//! There are two fastloops. [`symbol_loop`] looks up one symbol at a time, as
+//! libdeflate's does. [`step_loop`] looks up whole steps, in a table that only
+//! blocks with enough input get. This has all that they share, the generic
+//! loop, and [`run`], which picks the fastloop.
 
 use super::tables::*;
 use super::Error;
 use copy::{copy_match, copy_match_slow};
+use step_table::{HAS_STEPS, LONGEST_COPY, LONG_COPY, SHORT_COPY};
 #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2"), feature = "std"))]
-use symbol_loop::symbol_loop_bmi2;
-use symbol_loop::symbol_loop_default;
+use {step_loop::step_loop_bmi2, symbol_loop::symbol_loop_bmi2};
+use {step_loop::step_loop_default, symbol_loop::symbol_loop_default};
 
 mod copy;
+mod step_loop;
+pub(super) mod step_table;
 mod symbol_loop;
 
 type BitBuf = usize;
@@ -273,7 +281,18 @@ pub(super) enum Status {
     Full(Resume),
 }
 
-/// Why the fastloop returned.
+/// Which fastloop to run.
+#[derive(Clone, Copy)]
+enum Loop {
+    /// [`symbol_loop`], the main variant.
+    Symbols,
+    /// [`symbol_loop`], the `TAIL` variant.
+    Tail,
+    /// [`step_loop`].
+    Steps,
+}
+
+/// Why a fastloop returned.
 enum FastExit {
     /// The input or output is too near its end to continue safely.
     Margin,
@@ -282,6 +301,9 @@ enum FastExit {
     /// An invalid symbol, or a match offset that reaches back before the
     /// start of the output.
     BadData,
+    /// Only from [`step_loop`]: the step table has the next symbol as
+    /// `OTHER`.
+    Other,
 }
 
 /// Whether a match `offset` back from `out_pos` is invalid: before the start
@@ -343,6 +365,21 @@ impl<'a> FastState<'a> {
     }
 }
 
+/// Runs the fastloop `$which`, given the compiled copies to call.
+macro_rules! run_loop {
+    ($symbol_loop:ident, $step_loop:ident, $t:ident, $s:ident, $which:ident) => {
+        match $which {
+            Loop::Tail if WRITE => $symbol_loop::<WRITE, true>($t, $s),
+            Loop::Steps if HAS_STEPS => match $t.step_table.copy {
+                LONG_COPY if WRITE => $step_loop::<WRITE, LONG_COPY>($t, $s),
+                LONGEST_COPY if WRITE => $step_loop::<WRITE, LONGEST_COPY>($t, $s),
+                _ => $step_loop::<WRITE, SHORT_COPY>($t, $s),
+            },
+            _ => $symbol_loop::<WRITE, false>($t, $s),
+        }
+    };
+}
+
 /// Decompresses one DEFLATE stream from `input` into `output`, with the
 /// best compiled version of the decode loop for this CPU.
 ///
@@ -378,8 +415,11 @@ pub(super) fn run<const RESUMABLE: bool, const WRITE: bool>(
 ) -> Result<Status, Error> {
     #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2"), feature = "std"))]
     {
-        if !cfg!(sirocco_no_bmi2) && std::is_x86_feature_detected!("bmi2") {
-            // SAFETY: the CPU supports BMI2.
+        if !cfg!(sirocco_no_bmi2)
+            && std::is_x86_feature_detected!("bmi2")
+            && std::is_x86_feature_detected!("sse4.1")
+        {
+            // SAFETY: the CPU supports BMI2 and SSE4.1.
             return unsafe {
                 run_bmi2::<RESUMABLE, WRITE>(t, input, output, out_len, resume, more_input)
             };
@@ -392,20 +432,14 @@ pub(super) fn run<const RESUMABLE: bool, const WRITE: bool>(
         out_len,
         resume,
         more_input,
-        |t, s, tail| {
-            if WRITE && tail {
-                symbol_loop_default::<WRITE, true>(t, s)
-            } else {
-                symbol_loop_default::<WRITE, false>(t, s)
-            }
-        },
+        |t, s, which| run_loop!(symbol_loop_default, step_loop_default, t, s, which),
     )
 }
 
 /// [`run`] compiled with BMI2, which turns the variable-width bit extractions
 /// into `bzhi` / `shrx`. libdeflate does the same.
 #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2"), feature = "std"))]
-#[target_feature(enable = "bmi2")]
+#[target_feature(enable = "bmi2,sse4.1")]
 fn run_bmi2<const RESUMABLE: bool, const WRITE: bool>(
     t: &mut Tables,
     input: &[u8],
@@ -423,18 +457,11 @@ fn run_bmi2<const RESUMABLE: bool, const WRITE: bool>(
         out_len,
         resume,
         more_input,
-        |t, s, tail| {
-            if WRITE && tail {
-                symbol_loop_bmi2::<WRITE, true>(t, s)
-            } else {
-                symbol_loop_bmi2::<WRITE, false>(t, s)
-            }
-        },
+        |t, s, which| run_loop!(symbol_loop_bmi2, step_loop_bmi2, t, s, which),
     )
 }
 
-/// The decoder behind [`run`], given the compiled `fastloop` to call, which
-/// gets whether to run its `TAIL` variant.
+/// The decoder behind [`run`], given the compiled fastloops to call.
 #[inline(always)]
 fn decompress<const RESUMABLE: bool, const WRITE: bool>(
     t: &mut Tables,
@@ -443,7 +470,7 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
     out_len: usize,
     resume: Option<&Resume>,
     more_input: bool,
-    fastloop: impl Fn(&Tables, &mut FastState<'_>, bool) -> FastExit,
+    fastloop: impl Fn(&Tables, &mut FastState<'_>, Loop) -> FastExit,
 ) -> Result<Status, Error> {
     use Error::*;
 
@@ -741,13 +768,18 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
         }
 
         'block_done: {
-            // The main fastloop's table must be of the full width. A
+            let block_start = c.in_pos;
+            let mut which = Loop::Symbols;
+            // The main symbol loop's table must be of the full width. A
             // narrower one (a small code's) is widened only here, so that
             // small streams, which never get this far, don't pay for it.
             if !(WRITE && out_len - c.out_pos < FASTLOOP_MAX_BYTES_WRITTEN)
                 && input.len() - c.in_pos >= FASTLOOP_IN_WINDOW
             {
                 t.widen_litlen();
+                if t.use_steps(t.block_input + input.len() - c.in_pos) {
+                    which = Loop::Steps;
+                }
             }
             // The fastloop, while the input and output are far from their
             // ends. Every variant of this function calls the same compiled
@@ -757,19 +789,19 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
             // the tail variant, which checks that each match fits instead.
             let near_end =
                 |s: &FastState<'_>| WRITE && s.out_len - s.out_pos < FASTLOOP_MAX_BYTES_WRITTEN;
-            let mut exit = if near_end(&s) {
-                FastExit::Margin
-            } else {
-                fastloop(t, &mut s, false)
-            };
+            let mut exit = FastExit::Margin;
+            if !near_end(&s) {
+                exit = fastloop(t, &mut s, which);
+            }
             if matches!(exit, FastExit::Margin) && near_end(&s) {
-                exit = fastloop(t, &mut s, true);
+                exit = fastloop(t, &mut s, Loop::Tail);
             }
             s.finish(&mut c);
+            t.block_input += c.in_pos - block_start;
             match exit {
                 FastExit::EndOfBlock => break 'block_done,
                 FastExit::BadData => bad!(),
-                FastExit::Margin => {}
+                FastExit::Margin | FastExit::Other => {}
             }
 
             // The generic loop, for when the input or output is near its end.
