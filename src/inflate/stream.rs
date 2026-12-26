@@ -78,6 +78,7 @@ pub(super) struct Core<const WRITE: bool> {
 }
 
 impl<const WRITE: bool> Core<WRITE> {
+    #[inline(always)]
     const fn new(format: Format) -> Self {
         Core {
             format,
@@ -203,14 +204,16 @@ impl<const WRITE: bool> Core<WRITE> {
         self.stage == Stage::Done || (self.stage == Stage::Header && self.total_in == 0)
     }
 
-    /// [`run`](Self::run) for a whole stream in `input`, with the one-shot
-    /// loop. If `buf` fills up, `run` carries on from there.
+    /// [`run`](Self::run) for a stream that is likely all in `input`, as it
+    /// must be with `end`: without the detour of its stages, and with `end`
+    /// in the one-shot loop. If it isn't, or `buf` fills up, `run` carries on
+    /// from there.
     ///
     /// Not inlined, so the decode loop is inlined here alone: inlined into
     /// `Decoder::decompress`, small streams decoded 5-10% slower.
     #[inline(never)]
-    fn run_whole(&mut self, input: &[u8], buf: &mut [u8]) -> Result<Run, Error> {
-        let r = self.whole(input, buf);
+    fn run_whole(&mut self, input: &[u8], buf: &mut [u8], end: bool) -> Result<Run, Error> {
+        let r = self.whole(input, buf, end);
         if r.is_err() {
             self.stage = Stage::Done;
         }
@@ -218,20 +221,31 @@ impl<const WRITE: bool> Core<WRITE> {
     }
 
     #[inline(always)]
-    fn whole(&mut self, input: &[u8], buf: &mut [u8]) -> Result<Run, Error> {
+    fn whole(&mut self, input: &[u8], buf: &mut [u8], end: bool) -> Result<Run, Error> {
         let format = self.format;
+        (self.total_in, self.total_out) = (0, 0);
         // The header, body and trailer in turn, each from all of the input
         // left, so that an error is found where zlib finds it.
-        let start = body_start(format, input)?;
+        let start = match body_start(format, input) {
+            // Also for a bad one, to count what was read of it.
+            Err(_) if !end => {
+                self.restart();
+                return self.run(input, buf, end);
+            }
+            r => r?,
+        };
+        // What an error leaves as the totals, but not with `end`: the caller
+        // has all of the input then.
+        if !end {
+            self.total_in = start as u64;
+        }
         let out_len = self.out_len(buf);
-        let r = decode::run::<false, WRITE>(
-            &mut self.tables,
-            &input[start..],
-            buf,
-            out_len,
-            None,
-            false,
-        )?;
+        let (t, body) = (&mut self.tables, &input[start..]);
+        let r = if end {
+            decode::run::<false, WRITE>(t, body, buf, out_len, None, false)
+        } else {
+            decode::run::<true, WRITE>(t, body, buf, out_len, None, true)
+        }?;
         let (written, used) = match &r {
             Status::Done(consumed, written) => (*written, start + consumed),
             Status::Full(r) => (r.out_pos(), start + r.in_pos()),
@@ -244,40 +258,81 @@ impl<const WRITE: bool> Core<WRITE> {
                 check.count(written);
             }
         }
-        if let Status::Full(r) = r {
-            return Ok(self.carry_on(r, check, used, written));
+        if !end {
+            self.total_in = input.len().min(used + trailer_len(format)) as u64;
+            self.total_out = written as u64;
         }
-        let consumed = check.verify_at(input, used)?;
-        self.stage = Stage::Done;
+        let resume = match r {
+            Status::Done(..) => match check.verify_at(input, used) {
+                Err(Error::Truncated) if !end => None,
+                consumed => {
+                    let consumed = consumed?;
+                    self.stage = Stage::Done;
+                    self.pos = written;
+                    self.total_in = consumed as u64;
+                    self.total_out = written as u64;
+                    return Ok(Run {
+                        consumed,
+                        start: 0,
+                        done: true,
+                        full: false,
+                    });
+                }
+            },
+            Status::Full(r) => Some(r),
+        };
+        self.carry_on(input, used, resume, check, written)
+    }
+
+    /// Sets up [`run`](Self::run) to carry on after `whole` stopped at
+    /// `input[used..]`: at `resume` or, without one, in the trailer.
+    #[cold]
+    #[inline(never)]
+    fn carry_on(
+        &mut self,
+        input: &[u8],
+        used: usize,
+        resume: Option<Resume>,
+        check: Check,
+        written: usize,
+    ) -> Result<Run, Error> {
+        self.restart();
+        self.fresh = false;
+        self.check = check;
         self.pos = written;
-        self.total_in = consumed as u64;
         self.total_out = written as u64;
+        let mut consumed = used;
+        let mut full = false;
+        if let Some(r) = resume {
+            self.stage = Stage::Body;
+            if r.needs_input() {
+                self.keep(&input[used..])?;
+                consumed = input.len();
+            } else {
+                full = WRITE;
+            }
+            self.resume = r;
+        } else {
+            self.stage = Stage::Trailer;
+            self.collect_trailer(input, &mut consumed);
+        }
+        self.total_in = consumed as u64;
         Ok(Run {
             consumed,
             start: 0,
-            done: true,
-            full: false,
+            done: false,
+            full,
         })
     }
 
-    /// Sets up [`run`](Self::run) to carry on after `whole` filled the buffer.
-    #[cold]
-    #[inline(never)]
-    fn carry_on(&mut self, r: Resume, check: Check, used: usize, written: usize) -> Run {
-        self.restart();
-        self.stage = Stage::Body;
-        self.fresh = false;
-        self.resume = r;
-        self.check = check;
-        self.pos = written;
-        self.total_in = used as u64;
-        self.total_out = written as u64;
-        Run {
-            consumed: used,
-            start: 0,
-            done: false,
-            full: WRITE,
+    /// Keeps the cut-off symbol or block header `rest` for the next call.
+    fn keep(&mut self, rest: &[u8]) -> Result<(), Error> {
+        if rest.len() > CARRY_LEN {
+            return Err(Error::BadData);
         }
+        self.carry[..rest.len()].copy_from_slice(rest);
+        self.carry_len = rest.len();
+        Ok(())
     }
 
     /// Goes through the stages while there is input and room.
@@ -307,6 +362,16 @@ impl<const WRITE: bool> Core<WRITE> {
                     }
                 }
                 Stage::Trailer => {
+                    if self.carry_len == 0
+                        && self.trailer_len == 0
+                        && input.len() - *ip >= trailer_len(self.format)
+                    {
+                        // All there, as nearly always.
+                        let trailer = *ip;
+                        *ip += trailer_len(self.format);
+                        self.check.verify_at(input, trailer)?;
+                        return Ok(Stop::Done);
+                    }
                     let complete = self.collect_trailer(input, ip);
                     self.check.verify(&self.trailer[..self.trailer_len])?;
                     if !complete {
@@ -363,13 +428,7 @@ impl<const WRITE: bool> Core<WRITE> {
                     let pos = r.in_pos();
                     self.resume = r;
                     if self.resume.needs_input() {
-                        // Keep the cut-off symbol or block header.
-                        let keep = &rest[pos..];
-                        if keep.len() > CARRY_LEN {
-                            return Err(Error::BadData);
-                        }
-                        self.carry[..keep.len()].copy_from_slice(keep);
-                        self.carry_len = keep.len();
+                        self.keep(&rest[pos..])?;
                         *ip = input.len();
                         Step::NeedInput
                     } else {
@@ -406,20 +465,20 @@ impl<const WRITE: bool> Core<WRITE> {
             Status::Full(r) => {
                 self.output(buf, r.out_pos());
                 let pos = r.in_pos();
-                if r.needs_input() && pos < old {
+                if r.needs_input() && (pos < old || take == rest.len()) {
                     // Still short of input: keep all of it.
                     self.drain_carry(pos);
                     *ip += take;
                     // The next call rebases it on the carry.
                     self.resume = r;
-                    if take == 0 {
-                        if self.carry_len == CARRY_LEN {
-                            // Longer than any block header.
-                            return Err(Error::BadData);
-                        }
-                        return Ok(Step::NeedInput);
+                    if take > 0 && take < rest.len() {
+                        return Ok(Step::Continue);
                     }
-                    Step::Continue
+                    if self.carry_len == CARRY_LEN {
+                        // Longer than any block header.
+                        return Err(Error::BadData);
+                    }
+                    Step::NeedInput
                 } else {
                     let needs_input = r.needs_input();
                     self.unload_carry(pos, old, ip);
@@ -686,8 +745,8 @@ impl Decoder {
         end_of_input: bool,
     ) -> Result<Progress<'b>, Error> {
         let core = &mut self.core;
-        let r = if end_of_input && core.can_run_whole() {
-            core.run_whole(input, buf)?
+        let r = if core.can_run_whole() && (end_of_input || !buf.is_empty()) {
+            core.run_whole(input, buf, end_of_input)?
         } else {
             if core.stage == Stage::Done {
                 core.restart();

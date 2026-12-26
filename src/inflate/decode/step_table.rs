@@ -18,15 +18,12 @@
 //! steps between refills.
 
 use super::super::tables::{
-    LITLEN_DECODE_RESULTS, MAX_CODEWORD_LEN, NUM_OFFSET_SYMS, OFFSET_DECODE_RESULTS,
+    count_lens, double, Entry, LITLEN_DECODE_RESULTS, MAX_CODEWORD_LEN, NUM_OFFSET_SYMS,
+    OFFSET_DECODE_RESULTS,
 };
 
 /// Whether this target uses the table. Without it, it has no entries.
 pub(in crate::inflate) const HAS_STEPS: bool = usize::BITS == 64;
-
-/// The input that a block should have for the table to be built: enough to make
-/// up for the time that takes. Little in tests, so that they cover it.
-pub(in crate::inflate) const STEPS_MIN_INPUT: usize = if cfg!(test) { 64 } else { 2 << 10 };
 
 /// The table's index bits. More make steps of more symbols, but take more of
 /// the L1 cache from the output: 13 are about 2% slower on whole files with
@@ -69,7 +66,7 @@ const _: () = assert!(2 * STEP_TABLEBITS - 1 <= MAX_STEP_BITS, "two literals fit
 /// For two literals, the extra bits are the codeword of the second. For a
 /// length alone they are as for an offset, but of the length.
 #[derive(Clone, Copy)]
-pub(super) struct Step([u8; 4]);
+pub(in crate::inflate) struct Step([u8; 4]);
 
 // `&self`, though it would fit in a register: the loop seldom wants all of a
 // step at once, and loads are cheaper here than shifts and masks.
@@ -129,6 +126,71 @@ impl Step {
     }
 }
 
+impl Entry for Step {
+    #[inline(always)]
+    fn new(entry: u32) -> Self {
+        Step(entry.to_ne_bytes())
+    }
+    #[inline(always)]
+    fn get(self) -> u32 {
+        u32::from_ne_bytes(self.0)
+    }
+}
+
+/// What tells whether a block is worth a [`StepTable`].
+#[derive(Clone, Copy)]
+pub(in crate::inflate) struct Worth {
+    /// What a byte of input saves with the table.
+    saves: u32,
+    /// What building the table takes, in the same unit.
+    cost: u32,
+}
+
+impl Worth {
+    pub(in crate::inflate) const NONE: Self = Worth { saves: 0, cost: 0 };
+
+    /// What a step saves is mostly a branch per match that is hard to predict,
+    /// so it depends on the codespace that lengths have. A fifth is for what
+    /// else it saves. The table takes longer to build the more of the litlen
+    /// symbols are in use, of which there are `used`. The numbers are the best
+    /// fit to 2,600 blocks of 1 to 32 KB.
+    #[inline(always)]
+    pub(in crate::inflate) fn new(litlen_lens: &[u8], used: u32) -> Self {
+        Worth {
+            saves: share(litlen_lens, 257..286) + SHARE_ALL / 5,
+            cost: (550 + 3 * used) * SHARE_ALL,
+        }
+    }
+
+    /// Whether building the table for `input` bytes of the block, after the
+    /// `seen` ones before them, takes less time than it saves. `cut_off` is
+    /// whether that is all of the input so far, but not the end of it.
+    #[inline(always)]
+    pub(in crate::inflate) fn pays_off(self, input: usize, seen: usize, cut_off: bool) -> bool {
+        if cfg!(test) {
+            // Mostly, so that tests cover all there is.
+            return input >= 64 && !input.is_multiple_of(3);
+        }
+        let input = if seen == 0 {
+            // The block may go on, which in a long piece is likely.
+            input << u32::from(cut_off && input >= 7 << 9)
+        } else {
+            // A block that didn't end in one piece of the input likely goes on
+            // after this one too, the more so the longer it is already. But
+            // tiny pieces say little.
+            let input = input + seen / 5;
+            if input < 1 << 10 {
+                return false;
+            }
+            3 * input
+        };
+        input as u64 * u64::from(self.saves) >= u64::from(self.cost)
+    }
+}
+
+/// The steps of a [`StepTable`].
+pub(in crate::inflate) type Steps = [Step; SIZE];
+
 /// The table, indexed by the next `STEP_TABLEBITS` bits: 20 KiB.
 #[derive(Clone)]
 pub(in crate::inflate) struct StepTable {
@@ -137,7 +199,8 @@ pub(in crate::inflate) struct StepTable {
     /// because each lookup waits only for this, and it alone takes little of
     /// the cache.
     bits: [u8; SIZE],
-    steps: [Step; SIZE],
+    /// Or, while it is unused, a block's [`WideCodes`].
+    pub(in crate::inflate) steps: Steps,
     /// The longest match that is a step: `SHORT_COPY`, `LONG_COPY` or
     /// `LONGEST_COPY`.
     pub(super) copy: usize,
@@ -222,20 +285,28 @@ impl StepTable {
         let longest = self.copy;
 
         // Offsets by codeword length and then by base, each a codeword and its
-        // `OFFSET_DECODE_RESULTS`.
+        // `OFFSET_DECODE_RESULTS`. `next` has where the next of each length
+        // goes and its codeword; those not in use go at the end.
         let mut offsets = [(0, 0); NUM_OFFSET_SYMS];
         let mut offsets_to = [0; MAX_BITS + 1];
-        let (mut n, mut code) = (0, 0);
-        for (len, to) in offsets_to.iter_mut().enumerate().skip(1) {
+        let counts = count_lens(offset_lens);
+        let mut next = [(NUM_OFFSET_SYMS - 1, 0); MAX_CODEWORD_LEN + 1];
+        let (mut n, mut code) = (0, 0u16);
+        for len in 1..=MAX_CODEWORD_LEN {
             code <<= 1;
-            for (&l, &result) in offset_lens.iter().zip(&OFFSET_DECODE_RESULTS) {
-                if usize::from(l) == len {
-                    offsets[n % NUM_OFFSET_SYMS] = (reverse(code, len), result);
-                    n += 1;
-                    code += 1;
-                }
+            next[len] = (n, code);
+            n += counts[len] as usize;
+            code += counts[len] as u16;
+            if len <= MAX_BITS {
+                offsets_to[len] = n;
             }
-            *to = n;
+        }
+        for (&l, &result) in offset_lens.iter().zip(&OFFSET_DECODE_RESULTS) {
+            let len = usize::from(l) & MAX_CODEWORD_LEN;
+            let (to, code) = &mut next[len];
+            offsets[*to % NUM_OFFSET_SYMS] = (reverse(*code, len.max(1)), result);
+            *to += usize::from(len != 0);
+            *code += 1;
         }
 
         // What has been in the table for shorter codewords, as heads: literals
@@ -263,8 +334,8 @@ impl StepTable {
         self.steps[..1].fill(Step([0; 4]));
         for total in 1..=MAX_BITS {
             let half = 1 << (total - 1);
-            self.bits.copy_within(..half, half);
-            self.steps.copy_within(..half, half);
+            double(&mut self.bits, half);
+            double(&mut self.steps, half);
 
             // Every symbol alone.
             code <<= 1;
@@ -468,11 +539,11 @@ mod tests {
             let num_litlen_syms = 1 + lens.iter().rposition(|&l| l != 0).unwrap();
             lens.truncate(num_litlen_syms);
             lens.extend(random_lens(&mut rng, 30, m));
-            t.lens[..lens.len()].copy_from_slice(&lens);
-            assert!(t.build_dynamic(num_litlen_syms, 30));
+            t.dynamic().lens[..lens.len()].copy_from_slice(&lens);
+            assert!(t.build_dynamic(num_litlen_syms, 30, count_lens(&lens), 0, rng() % 2 == 0));
             t.widen_litlen();
-            t.use_steps(usize::MAX);
-            let c = &t.step_table;
+            t.use_steps(1 << 20, false);
+            let c = t.step_table.as_ref().unwrap();
             if !c.useful {
                 continue;
             }
@@ -500,7 +571,7 @@ mod tests {
             let mut told = std::vec![Vec::new(); 16];
             told[15] = (0..1 << 15)
                 .map(|buf| {
-                    let (e, before) = look_up(&t.litlen, LITLEN_TABLEBITS, buf);
+                    let (e, before) = look_up(&t.codes().litlen, LITLEN_TABLEBITS, buf);
                     u32::from(e & HUFFDEC_LITERAL != 0) * (before + (e & 0xFF))
                 })
                 .collect();
@@ -513,7 +584,7 @@ mod tests {
                 // Random bits past the index, for extra bits.
                 let buf = i | rng() << STEP_TABLEBITS;
                 let (bits, step) = (c.bits(i), c.step(i));
-                let (e, before) = look_up(&t.litlen, LITLEN_TABLEBITS, buf);
+                let (e, before) = look_up(&t.codes().litlen, LITLEN_TABLEBITS, buf);
                 if e & HUFFDEC_LITERAL != 0 {
                     let used = before + (e & 0xFF);
                     if used > STEP_TABLEBITS {
@@ -521,7 +592,7 @@ mod tests {
                         other += 1;
                         continue;
                     }
-                    let (next, before) = look_up(&t.litlen, LITLEN_TABLEBITS, buf >> used);
+                    let (next, before) = look_up(&t.codes().litlen, LITLEN_TABLEBITS, buf >> used);
                     let both = used + before + (next & 0xFF);
                     let second = told[(STEP_TABLEBITS - used) as usize][i >> used];
                     let two = (1..=STEP_TABLEBITS).contains(&second);
@@ -543,7 +614,7 @@ mod tests {
                         other += 1;
                         continue;
                     }
-                    let o = look_up(&t.offset, OFFSET_TABLEBITS, buf >> used);
+                    let o = look_up(&t.codes().offset, OFFSET_TABLEBITS, buf >> used);
                     let (offset, codeword_bits, offset_bits) = value(o, buf >> used);
                     let whole = o.0 & HUFFDEC_EXCEPTIONAL == 0
                         && used + codeword_bits <= STEP_TABLEBITS

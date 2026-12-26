@@ -109,6 +109,7 @@ struct VecDecoder {
 
 #[cfg(feature = "alloc")]
 impl VecDecoder {
+    #[inline(always)]
     fn new(format: Format) -> Self {
         VecDecoder {
             format,

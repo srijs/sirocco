@@ -5,7 +5,6 @@ use super::step_table::{
     Step, StepTable, LENGTH_ONLY as NOT_STEP, MAX_STEP_BITS, OTHER, STEP_TABLEBITS,
 };
 use super::*;
-use core::hint::select_unpredictable;
 
 /// [`step_loop()`] without BMI2, shared like [`symbol_loop_default`].
 #[inline(never)]
@@ -167,7 +166,7 @@ fn step_loops<const WRITE: bool, const COPY: usize>(
             // Here rather than in the loop, whose register allocation it would
             // get in the way of.
             FastExit::Other => {
-                if let Some(exit) = other_symbol::<WRITE>(t, s) {
+                if let Some(exit) = other_symbol::<WRITE>(t.codes(), s) {
                     return exit;
                 }
             }
@@ -180,12 +179,12 @@ fn step_loops<const WRITE: bool, const COPY: usize>(
 /// [`step_loop()`] left enough bits, and enough room in the output. Returns
 /// how the block ended, if it did.
 #[inline(never)]
-fn other_symbol<const WRITE: bool>(t: &Tables, s: &mut FastState<'_>) -> Option<FastExit> {
+fn other_symbol<const WRITE: bool>(codes: &Codes, s: &mut FastState<'_>) -> Option<FastExit> {
     let mut saved = s.bits.buf;
-    let mut entry = t.litlen[s.bits.peek(LITLEN_TABLEBITS)];
+    let mut entry = codes.litlen[s.bits.peek(LITLEN_TABLEBITS)];
     s.bits.consume_entry(entry);
     if entry & (HUFFDEC_LITERAL | HUFFDEC_SUBTABLE_POINTER) == HUFFDEC_SUBTABLE_POINTER {
-        entry = t.litlen[s.bits.subtable_index(entry)];
+        entry = codes.litlen[s.bits.subtable_index(entry)];
         saved = s.bits.buf;
         s.bits.consume_entry(entry);
     }
@@ -204,7 +203,7 @@ fn other_symbol<const WRITE: bool>(t: &Tables, s: &mut FastState<'_>) -> Option<
         });
     }
     let length = entry_value(entry, saved);
-    let offset = decode_offset(t, &mut s.bits);
+    let offset = decode_offset(codes, &mut s.bits);
     if bad_offset::<WRITE>(offset, s.out_pos) {
         return Some(FastExit::BadData);
     }
@@ -246,6 +245,9 @@ fn step_loop<const WRITE: bool, const COPY: usize, const FAR: bool>(
         bits,
         ..
     } = *s;
+    let Some((codes, step_table)) = t.steps() else {
+        return FastExit::Margin;
+    };
     // The window, or else all `len` bytes.
     let windowed = WRITE && FAR;
     let (size, room) = if windowed {
@@ -280,7 +282,7 @@ fn step_loop<const WRITE: bool, const COPY: usize, const FAR: bool>(
     macro_rules! look_up {
         () => {
             index = StepTable::index(buf);
-            next = t.step_table.bits(index);
+            next = step_table.bits(index);
         };
     }
 
@@ -315,7 +317,7 @@ fn step_loop<const WRITE: bool, const COPY: usize, const FAR: bool>(
                     () => {
                         let (saved, taken) = (buf, next);
                         buf = buf.wrapping_shr(next);
-                        let step = t.step_table.step(index);
+                        let step = step_table.step(index);
                         look_up!();
                         if WRITE || !FAR {
                             let extra = step.extra(saved, taken);
@@ -335,7 +337,7 @@ fn step_loop<const WRITE: bool, const COPY: usize, const FAR: bool>(
                             }
                             if WRITE {
                                 // Of a step of literals, those are the first words.
-                                let first = |copied| choose(copied, step, t.step_table.second(extra));
+                                let first = |copied| choose(copied, step, step_table.second(extra));
                                 match COPY {
                                     SHORT_COPY => copy_words!(window, COPY, FAR, from, pos, first),
                                     LONG_COPY => copy_words!(window, COPY, FAR, from, pos, first, a 16, b 24),
@@ -380,9 +382,9 @@ fn step_loop<const WRITE: bool, const COPY: usize, const FAR: bool>(
                 break 'done FastExit::Other;
             }
             bits.buf = buf.wrapping_shr(next);
-            let step = t.step_table.step(index);
+            let step = step_table.step(index);
             let length = step.value(step.extra(buf, next));
-            let offset = decode_offset(t, &mut bits);
+            let offset = decode_offset(codes, &mut bits);
             if bad_offset::<WRITE>(offset, pos) {
                 return FastExit::BadData;
             }
@@ -413,11 +415,11 @@ fn step_loop<const WRITE: bool, const COPY: usize, const FAR: bool>(
 
 /// Decodes the offset at the front of `bits`, or 0 for an invalid one.
 #[inline(always)]
-fn decode_offset(t: &Tables, bits: &mut Bits) -> usize {
-    let mut entry = t.offset[bits.peek(OFFSET_TABLEBITS)];
+fn decode_offset(codes: &Codes, bits: &mut Bits) -> usize {
+    let mut entry = codes.offset[bits.peek(OFFSET_TABLEBITS)];
     if entry & HUFFDEC_EXCEPTIONAL != 0 {
         bits.consume(OFFSET_TABLEBITS);
-        entry = t.offset[bits.subtable_index(entry)];
+        entry = codes.offset[bits.subtable_index(entry)];
     }
     let saved = bits.buf;
     bits.consume_entry(entry);

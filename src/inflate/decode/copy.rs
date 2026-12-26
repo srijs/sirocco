@@ -90,6 +90,24 @@ const REPEAT: [u128; 8] = {
 /// `16 / p * p`, without a division.
 const PATTERN_STEP: [u8; 8] = [16, 16, 16, 15, 16, 15, 12, 14];
 
+/// Copies the `length`-byte match at `offset` back to `output[dst..]`, near
+/// the end of `output`. It may write past the match, but not past the end.
+#[inline(always)]
+pub(super) fn copy_match_tail(output: &mut [u8], dst: usize, offset: usize, length: usize) {
+    const SPAN: usize = 5 * WORDBYTES;
+    // Most matches are short and from further back than a word.
+    if length <= SPAN && offset >= WORDBYTES {
+        if let Some(w) = output.get_mut(dst - offset..dst + SPAN) {
+            for k in 0..5 {
+                let x = *w[k * WORDBYTES..].first_chunk::<WORDBYTES>().unwrap();
+                *w[offset + k * WORDBYTES..].first_chunk_mut().unwrap() = x;
+            }
+            return;
+        }
+    }
+    copy_match_slow(output, dst, offset, length);
+}
+
 /// Copies the `length`-byte match at `offset` back to `output[dst..]`
 /// without writing past it.
 #[inline(always)]
@@ -152,6 +170,13 @@ mod tests {
     #[test]
     fn copy_match_matches_byte_copy() {
         check_against_byte_copy(copy_match, MATCH_SPAN, true);
+    }
+
+    #[test]
+    fn copy_match_tail_matches_byte_copy() {
+        for room in [0, 1, 7, 8, 39, 40, 100] {
+            check_against_byte_copy(copy_match_tail, room, true);
+        }
     }
 
     #[test]

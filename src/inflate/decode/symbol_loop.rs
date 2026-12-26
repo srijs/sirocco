@@ -6,36 +6,42 @@ use super::*;
 /// The one compiled copy of each variant of [`symbol_loop()`] without BMI2,
 /// shared by the one-shot and resumable decode loops.
 #[inline(never)]
-pub(super) fn symbol_loop_default<const WRITE: bool, const TAIL: bool>(
-    t: &Tables,
+pub(super) fn symbol_loop_default<C: CodeTables, const WRITE: bool, const TAIL: bool>(
+    t: &C,
     s: &mut FastState<'_>,
 ) -> FastExit {
-    symbol_loop::<WRITE, TAIL>(t, s)
+    symbol_loop::<C, WRITE, TAIL>(t, s)
 }
 
 /// [`symbol_loop()`] compiled with BMI2, shared like [`symbol_loop_default`].
 #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2"), feature = "std"))]
 #[target_feature(enable = "bmi2")]
 #[inline(never)]
-pub(super) fn symbol_loop_bmi2<const WRITE: bool, const TAIL: bool>(
-    t: &Tables,
+pub(super) fn symbol_loop_bmi2<C: CodeTables, const WRITE: bool, const TAIL: bool>(
+    t: &C,
     s: &mut FastState<'_>,
 ) -> FastExit {
-    symbol_loop::<WRITE, TAIL>(t, s)
+    symbol_loop::<C, WRITE, TAIL>(t, s)
 }
 
 /// Output bytes that the `TAIL` variant needs ahead of it to start an
-/// iteration: room for the three literals it may write. It checks that each
-/// match fits as it comes up.
-const TAIL_MIN_OUT_ROOM: usize = 3;
+/// iteration: room for the literals it may write, three or, of the static code,
+/// four. It checks that each match fits as it comes up.
+const fn tail_min_out_room<C: CodeTables>() -> usize {
+    if C::STATIC {
+        4
+    } else {
+        3
+    }
+}
 
 /// Whether [`symbol_loop()`] decodes up to two extra literals per iteration.
 /// True on 64-bit targets.
 const EXTRA_LITERALS: bool =
-    can_consume_and_then_preload(2 * LITLEN_TABLEBITS + LENGTH_MAXBITS, OFFSET_TABLEBITS)
+    can_consume_and_then_preload(2 * WIDE_TABLEBITS + LENGTH_MAXBITS, OFFSET_TABLEBITS)
         && can_consume_and_then_preload(
-            2 * LITLEN_TABLEBITS + MAX_LITLEN_CODEWORD_LEN,
-            LITLEN_TABLEBITS,
+            2 * WIDE_TABLEBITS + MAX_LITLEN_CODEWORD_LEN,
+            WIDE_TABLEBITS,
         );
 
 /// The longest offset that can need a refill before the next litlen preload.
@@ -44,6 +50,27 @@ const OFFSET_MAX_REFILL_BITS: u32 = if OFFSET_MAXBITS - OFFSET_TABLEBITS > OFFSE
 } else {
     OFFSET_MAXFASTBITS
 };
+
+/// Looks up and consumes the subtable entry that `pointer` leads to, for the
+/// `TAIL` variant. Returns it, the bit buffer from before and what is left, or
+/// `None` for a match that doesn't fit in `room`, and always on 32-bit, where
+/// the rest of the symbol takes a refill, which can't be undone.
+// Not inlined: for so rare a case, it would take registers from the loop.
+#[cold]
+#[inline(never)]
+fn subtable_symbol<C: CodeTables>(
+    t: &C,
+    mut bits: Bits,
+    pointer: u32,
+    room: usize,
+) -> Option<(u32, BitBuf, Bits)> {
+    let entry = t.litlen(bits.subtable_index(pointer));
+    let saved_bitbuf = bits.buf;
+    bits.consume_entry(entry);
+    let fits = entry & (HUFFDEC_LITERAL | HUFFDEC_END_OF_BLOCK) != 0
+        || entry_value(entry, saved_bitbuf) <= room;
+    (EXTRA_LITERALS && fits).then_some((entry, saved_bitbuf, bits))
+}
 
 /// Decodes the symbols of a Huffman block for as long as the input and
 /// output are far enough from their ends that each iteration can work in
@@ -62,7 +89,10 @@ const OFFSET_MAX_REFILL_BITS: u32 = if OFFSET_MAXBITS - OFFSET_TABLEBITS > OFFSE
 /// `t`'s litlen and offset tables must be built for the current block, or
 /// the output is garbage.
 #[inline(always)]
-fn symbol_loop<const WRITE: bool, const TAIL: bool>(t: &Tables, s: &mut FastState<'_>) -> FastExit {
+fn symbol_loop<C: CodeTables, const WRITE: bool, const TAIL: bool>(
+    t: &C,
+    s: &mut FastState<'_>,
+) -> FastExit {
     let FastState {
         input,
         ref mut output,
@@ -80,7 +110,7 @@ fn symbol_loop<const WRITE: bool, const TAIL: bool>(t: &Tables, s: &mut FastStat
     let litlen_tablemask = if TAIL {
         t.litlen_mask()
     } else {
-        bitmask(LITLEN_TABLEBITS) as usize
+        bitmask(C::LITLEN_BITS) as usize
     };
     // The input not yet refilled from.
     let mut rest = &input[in_pos..];
@@ -108,7 +138,7 @@ fn symbol_loop<const WRITE: bool, const TAIL: bool>(t: &Tables, s: &mut FastStat
         // see the stores are in bounds.
         let out_len = if WRITE { output.len() } else { out_len };
         let margin = if TAIL {
-            TAIL_MIN_OUT_ROOM - 1
+            tail_min_out_room::<C>() - 1
         } else {
             FASTLOOP_MAX_BYTES_WRITTEN
         };
@@ -123,21 +153,84 @@ fn symbol_loop<const WRITE: bool, const TAIL: bool>(t: &Tables, s: &mut FastStat
             "a narrow table in the main fastloop"
         );
         refill!();
-        entry = t.litlen[bits.buf & litlen_tablemask];
+        entry = t.litlen(bits.buf & litlen_tablemask);
         loop {
             // Room for all that an iteration reads and writes. Besides
             // keeping clear of the buffers' ends, this lets the compiler
             // drop the bounds checks on refills and literal stores.
             if rest.len() < FASTLOOP_IN_WINDOW || out_pos >= out_end {
+                // The block mostly ends where the output does, after at most
+                // two more literals. The bits for all of them are there.
+                if TAIL && EXTRA_LITERALS {
+                    for _ in 1..tail_min_out_room::<C>() {
+                        if entry & HUFFDEC_LITERAL == 0 || out_pos >= out_len {
+                            break;
+                        }
+                        bits.consume_entry(entry);
+                        write_literal!(entry);
+                        entry = t.litlen(bits.buf & litlen_tablemask);
+                    }
+                    if entry & (HUFFDEC_LITERAL | HUFFDEC_END_OF_BLOCK | HUFFDEC_INVALID)
+                        == HUFFDEC_END_OF_BLOCK
+                    {
+                        bits.consume_entry(entry);
+                        break 'done FastExit::EndOfBlock;
+                    }
+                }
                 break 'done FastExit::Margin;
             }
             'next: {
+                if C::STATIC && EXTRA_LITERALS && entry & HUFFDEC_LITERAL != 0 {
+                    // A static literal's codeword has 8 or 9 bits, so look up
+                    // what comes after either at once, not after its lookup.
+                    // Adding its bits to those of the entry spares doing so
+                    // later, and keeps the compiler from making a single load
+                    // of the two, which would wait for `entry` again.
+                    let after = |bits: Bits| {
+                        [8, 9].map(|len| {
+                            t.litlen((bits.buf >> len) & litlen_tablemask)
+                                .wrapping_add(len)
+                        })
+                    };
+                    let mut ahead = after(bits);
+                    'run: loop {
+                        macro_rules! pair {
+                            () => {
+                                let both = select_unpredictable(entry & 1 != 0, ahead[1], ahead[0]);
+                                let run: &mut [u8; 2] =
+                                    output[out_pos..].first_chunk_mut().unwrap();
+                                run[0] = (entry >> 8) as u8;
+                                if both & HUFFDEC_LITERAL == 0 {
+                                    out_pos += 1;
+                                    bits.consume_entry(entry);
+                                    entry = both.wrapping_sub(entry & 0xFF);
+                                    break 'run;
+                                }
+                                run[1] = (both >> 8) as u8;
+                                out_pos += 2;
+                                bits.consume_entry(both);
+                                entry = t.litlen(bits.buf & litlen_tablemask);
+                                if entry & HUFFDEC_LITERAL == 0 {
+                                    break 'run;
+                                }
+                                ahead = after(bits);
+                            };
+                        }
+                        pair!();
+                        pair!();
+                        // After the lookups, so that they don't wait for it.
+                        refill!();
+                        if rest.len() < FASTLOOP_IN_WINDOW || out_pos >= out_end {
+                            break 'next;
+                        }
+                    }
+                }
                 // Consume the litlen entry, keeping the original bits
                 // in case extra length bits must be extracted.
                 saved_bitbuf = bits.buf;
                 bits.consume_entry(entry);
 
-                if entry & HUFFDEC_LITERAL != 0 {
+                if !(C::STATIC && EXTRA_LITERALS) && entry & HUFFDEC_LITERAL != 0 {
                     // A literal that needed no subtable. On 64-bit,
                     // decode up to two more right away.
                     if EXTRA_LITERALS {
@@ -159,13 +252,13 @@ fn symbol_loop<const WRITE: bool, const TAIL: bool>(t: &Tables, s: &mut FastStat
                             };
                         }
                         let lit = entry;
-                        entry = t.litlen[bits.buf & litlen_tablemask];
+                        entry = t.litlen(bits.buf & litlen_tablemask);
                         saved_bitbuf = bits.buf;
                         bits.consume_entry(entry);
                         write_literal!(lit);
                         if entry & HUFFDEC_LITERAL != 0 {
                             let lit = entry;
-                            entry = t.litlen[bits.buf & litlen_tablemask];
+                            entry = t.litlen(bits.buf & litlen_tablemask);
                             saved_bitbuf = bits.buf;
                             bits.consume_entry(entry);
                             write_literal!(lit);
@@ -173,7 +266,7 @@ fn symbol_loop<const WRITE: bool, const TAIL: bool>(t: &Tables, s: &mut FastStat
                                 // In lieu of the primary item, so it
                                 // doesn't count as an extra.
                                 let lit = entry;
-                                entry = t.litlen[bits.buf & litlen_tablemask];
+                                entry = t.litlen(bits.buf & litlen_tablemask);
                                 refill!();
                                 write_literal!(lit);
                                 out_pos += n;
@@ -182,12 +275,10 @@ fn symbol_loop<const WRITE: bool, const TAIL: bool>(t: &Tables, s: &mut FastStat
                         }
                         out_pos += n;
                     } else {
-                        const _: () = assert!(can_consume_and_then_preload(
-                            LITLEN_TABLEBITS,
-                            LITLEN_TABLEBITS
-                        ));
+                        const _: () =
+                            assert!(can_consume_and_then_preload(WIDE_TABLEBITS, WIDE_TABLEBITS));
                         let lit = entry;
-                        entry = t.litlen[bits.buf & litlen_tablemask];
+                        entry = t.litlen(bits.buf & litlen_tablemask);
                         refill!();
                         write_literal!(lit);
                         break 'next;
@@ -197,13 +288,11 @@ fn symbol_loop<const WRITE: bool, const TAIL: bool>(t: &Tables, s: &mut FastStat
                 // Not a literal: a length, a subtable pointer, or end
                 // of block.
                 if TAIL
-                    && (entry & HUFFDEC_SUBTABLE_POINTER != 0
-                        || (entry & HUFFDEC_EXCEPTIONAL == 0
-                            && entry_value(entry, saved_bitbuf) > out_len - out_pos))
+                    && entry & HUFFDEC_EXCEPTIONAL == 0
+                    && entry_value(entry, saved_bitbuf) > out_len - out_pos
                 {
-                    // A match that doesn't fit (or that needs a subtable,
-                    // which is rare) goes to the generic loop, which can
-                    // pause or fail cleanly before it. Nothing since the
+                    // A match that doesn't fit goes to the generic loop, which
+                    // can pause or fail cleanly before it. Nothing since the
                     // entry was consumed, so put its bits back.
                     bits.unconsume_entry(saved_bitbuf, entry);
                     break 'done FastExit::Margin;
@@ -222,18 +311,28 @@ fn symbol_loop<const WRITE: bool, const TAIL: bool>(t: &Tables, s: &mut FastStat
 
                     // Subtable pointer. The subtable entry may be a
                     // literal, a length or end of block.
-                    entry = t.litlen[bits.subtable_index(entry)];
-                    saved_bitbuf = bits.buf;
-                    bits.consume_entry(entry);
+                    if TAIL {
+                        let room = out_len - out_pos;
+                        let Some(found) = subtable_symbol(t, bits, entry, room) else {
+                            // As above.
+                            bits.unconsume_entry(saved_bitbuf, entry);
+                            break 'done FastExit::Margin;
+                        };
+                        (entry, saved_bitbuf, bits) = found;
+                    } else {
+                        entry = t.litlen(bits.subtable_index(entry));
+                        saved_bitbuf = bits.buf;
+                        bits.consume_entry(entry);
+                    }
 
-                    if !can_consume_and_then_preload(MAX_LITLEN_CODEWORD_LEN, LITLEN_TABLEBITS)
+                    if !can_consume_and_then_preload(MAX_LITLEN_CODEWORD_LEN, WIDE_TABLEBITS)
                         || !can_consume_and_then_preload(LENGTH_MAXBITS, OFFSET_TABLEBITS)
                     {
                         refill!();
                     }
                     if entry & HUFFDEC_LITERAL != 0 {
                         let lit = entry;
-                        entry = t.litlen[bits.buf & litlen_tablemask];
+                        entry = t.litlen(bits.buf & litlen_tablemask);
                         refill!();
                         write_literal!(lit);
                         break 'next;
@@ -254,17 +353,17 @@ fn symbol_loop<const WRITE: bool, const TAIL: bool>(t: &Tables, s: &mut FastStat
                     LENGTH_MAXFASTBITS,
                     OFFSET_TABLEBITS
                 ));
-                entry = t.offset[bits.peek(OFFSET_TABLEBITS)];
-                if can_consume_and_then_preload(OFFSET_MAXBITS, LITLEN_TABLEBITS) {
+                entry = t.offset(bits.peek(OFFSET_TABLEBITS));
+                if can_consume_and_then_preload(OFFSET_MAXBITS, WIDE_TABLEBITS) {
                     // 64-bit: at most one refill, then the whole
                     // offset plus the next litlen preload fit.
                     if entry & HUFFDEC_EXCEPTIONAL != 0 {
-                        if bits.avail() < OFFSET_MAXBITS + LITLEN_TABLEBITS - PRELOAD_SLACK {
+                        if bits.avail() < OFFSET_MAXBITS + WIDE_TABLEBITS - PRELOAD_SLACK {
                             refill!();
                         }
                         bits.consume(OFFSET_TABLEBITS);
-                        entry = t.offset[bits.subtable_index(entry)];
-                    } else if bits.avail() < OFFSET_MAXFASTBITS + LITLEN_TABLEBITS - PRELOAD_SLACK {
+                        entry = t.offset(bits.subtable_index(entry));
+                    } else if bits.avail() < OFFSET_MAXFASTBITS + WIDE_TABLEBITS - PRELOAD_SLACK {
                         refill!();
                     }
                 } else {
@@ -272,7 +371,7 @@ fn symbol_loop<const WRITE: bool, const TAIL: bool>(t: &Tables, s: &mut FastStat
                     refill!();
                     if entry & HUFFDEC_EXCEPTIONAL != 0 {
                         bits.consume(OFFSET_TABLEBITS);
-                        entry = t.offset[bits.subtable_index(entry)];
+                        entry = t.offset(bits.subtable_index(entry));
                         refill!();
                         const _: () = assert!(can_consume(OFFSET_MAXBITS - OFFSET_TABLEBITS));
                     } else {
@@ -288,25 +387,25 @@ fn symbol_loop<const WRITE: bool, const TAIL: bool>(t: &Tables, s: &mut FastStat
                     break 'done FastExit::BadData;
                 }
 
-                // Refill and preload the next litlen entry before
-                // copying, so their latency overlaps the copy.
-                if !can_consume_and_then_preload(OFFSET_MAX_REFILL_BITS, LITLEN_TABLEBITS)
-                    && bits.avail() < LITLEN_TABLEBITS - PRELOAD_SLACK
+                // Preload the next litlen entry before copying, so its latency
+                // overlaps the copy.
+                if !can_consume_and_then_preload(OFFSET_MAX_REFILL_BITS, WIDE_TABLEBITS)
+                    && bits.avail() < WIDE_TABLEBITS - PRELOAD_SLACK
                 {
                     refill!();
                 }
-                entry = t.litlen[bits.buf & litlen_tablemask];
-                refill!();
-
+                entry = t.litlen(bits.buf & litlen_tablemask);
                 if WRITE {
                     if TAIL {
                         // It fits, as checked above, but maybe without room
                         // to spare.
-                        copy_match_slow(output, out_pos, offset, length);
+                        copy_match_tail(output, out_pos, offset, length);
                     } else {
                         copy_match(output, out_pos, offset, length);
                     }
                 }
+                // Last, so that fewer values need a register across the copy.
+                refill!();
                 out_pos += length;
             }
         }

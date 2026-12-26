@@ -14,7 +14,8 @@
 
 use super::tables::*;
 use super::Error;
-use copy::{copy_match, copy_match_slow};
+use copy::{copy_match, copy_match_slow, copy_match_tail};
+use core::hint::select_unpredictable;
 use step_table::{HAS_STEPS, LONGEST_COPY, LONG_COPY, SHORT_COPY};
 #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2"), feature = "std"))]
 use {step_loop::step_loop_bmi2, symbol_loop::symbol_loop_bmi2};
@@ -53,15 +54,14 @@ const fn can_consume_and_then_preload(consume: u32, preload: u32) -> bool {
     CONSUMABLE_NBITS >= consume && FASTLOOP_PRELOADABLE_NBITS >= consume + preload
 }
 
-/// Worst-case output bytes written per fastloop iteration: two literals, a
-/// max-length match, and the word-copy overrun. (Three literals and no match
-/// write three bytes.)
-pub(super) const FASTLOOP_MAX_BYTES_WRITTEN: usize = 2 + MAX_MATCH_LEN + (5 * WORDBYTES) - 1;
+/// Worst-case output bytes written per fastloop iteration: two literals, or up
+/// to four of the static code, a max-length match, and the word-copy overrun.
+pub(super) const FASTLOOP_MAX_BYTES_WRITTEN: usize = 4 + MAX_MATCH_LEN + (5 * WORDBYTES) - 1;
 
 /// Worst-case input bytes read per fastloop iteration, including the word
 /// that a branchless refill reads past `in_next`.
 const FASTLOOP_MAX_BYTES_READ: usize =
-    (MAX_BITSLEFT + (2 * LITLEN_TABLEBITS) + LENGTH_MAXBITS + OFFSET_MAXBITS).div_ceil(8) as usize
+    (MAX_BITSLEFT + (2 * WIDE_TABLEBITS) + LENGTH_MAXBITS + OFFSET_MAXBITS).div_ceil(8) as usize
         + WORDBYTES;
 
 const DEFLATE_BLOCKTYPE_UNCOMPRESSED: BitBuf = 0;
@@ -330,6 +330,23 @@ const FASTLOOP_IN_WINDOW: usize = if FASTLOOP_MAX_BYTES_READ > 4 * (WORDBYTES - 
     4 * (WORDBYTES - 1) + WORDBYTES
 };
 
+/// The most bytes that a fastloop iteration may consume beyond those that are
+/// sure to be in the bit buffer when it starts: with two literals before a match.
+const FASTLOOP_UNHELD_BYTES: usize =
+    (2 * WIDE_TABLEBITS + LENGTH_MAXBITS + OFFSET_MAXBITS).div_ceil(8) as usize - (WORDBYTES - 1);
+
+/// How far past the end of the input the fastloop may read ahead (as zeros) at
+/// the start of an iteration: by less than the bit buffer holds, or it would
+/// have used up some of them.
+const PAST_INPUT: usize = WORDBYTES - 2;
+
+/// How far past the end of the input an iteration can start and most often still
+/// not consume more than there is.
+const LIKELY_HELD_BYTES: usize = PAST_INPUT / 2;
+
+/// Output that is left to the `TAIL` fastloop alone.
+const SMALL_OUTPUT: usize = 1000;
+
 /// The decoder state that [`symbol_loop`] runs on: a position in an input and
 /// an output buffer.
 struct FastState<'a> {
@@ -365,17 +382,40 @@ impl<'a> FastState<'a> {
     }
 }
 
+/// How much input there is at `c` for a block, for
+/// [`use_steps`](Tables::use_steps). Other streams may follow this one in the
+/// input, as in a git pack, so a block with little room for its output counts
+/// as small, however much input there is. Also returns whether the block may
+/// go on after that, in input to come.
+#[inline(always)]
+fn steps_input(input: &[u8], out_len: usize, c: &Cursor, more_input: bool) -> (usize, bool) {
+    let (left, room) = (input.len() - c.in_pos, (out_len - c.out_pos) / 2);
+    (left.min(room), more_input && left <= room)
+}
+
 /// Runs the fastloop `$which`, given the compiled copies to call.
 macro_rules! run_loop {
     ($symbol_loop:ident, $step_loop:ident, $t:ident, $s:ident, $which:ident) => {
         match $which {
-            Loop::Tail if WRITE => $symbol_loop::<WRITE, true>($t, $s),
-            Loop::Steps if HAS_STEPS => match $t.step_table.copy {
-                LONG_COPY if WRITE => $step_loop::<WRITE, LONG_COPY>($t, $s),
-                LONGEST_COPY if WRITE => $step_loop::<WRITE, LONGEST_COPY>($t, $s),
+            Loop::Tail => match $t.wide_codes() {
+                _ if WRITE && HAS_STEPS && $t.is_static => {
+                    $symbol_loop::<_, WRITE, true>(&StaticCodes, $s)
+                }
+                Some(codes) if WRITE => $symbol_loop::<_, WRITE, true>(codes, $s),
+                _ => $symbol_loop::<_, WRITE, true>($t.codes(), $s),
+            },
+            Loop::Steps if HAS_STEPS => match $t.step_table.as_ref().map(|table| table.copy) {
+                Some(LONG_COPY) if WRITE => $step_loop::<WRITE, LONG_COPY>($t, $s),
+                Some(LONGEST_COPY) if WRITE => $step_loop::<WRITE, LONGEST_COPY>($t, $s),
                 _ => $step_loop::<WRITE, SHORT_COPY>($t, $s),
             },
-            _ => $symbol_loop::<WRITE, false>($t, $s),
+            _ => match $t.wide_codes() {
+                _ if WRITE && HAS_STEPS && $t.is_static => {
+                    $symbol_loop::<_, WRITE, false>(&StaticCodes, $s)
+                }
+                Some(codes) if WRITE => $symbol_loop::<_, WRITE, false>(codes, $s),
+                _ => $symbol_loop::<_, WRITE, false>($t.codes(), $s),
+            },
         }
     };
 }
@@ -614,67 +654,68 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
                 }
 
                 // Read the precode codeword lengths.
-                let (explicit, implicit) =
-                    PRECODE_LENS_PERMUTATION.split_at(num_explicit_precode_lens);
-                for &sym in explicit {
-                    if c.bits.avail() < 3 {
-                        refill_bits!();
+                let tables = t.dynamic();
+                if can_consume(18 * 3) && num_explicit_precode_lens <= 18 {
+                    // One refill has them all, and zeros for the others.
+                    refill_bits!();
+                    let n = 3 * num_explicit_precode_lens as u32;
+                    let lens = c.bits.peek(n);
+                    c.bits.consume(n);
+                    for (i, &sym) in PRECODE_LENS_PERMUTATION.iter().enumerate() {
+                        tables.precode_lens[sym as usize] = (lens >> (3 * i)) as u8 & 7;
                     }
-                    t.precode_lens[sym as usize] = c.bits.peek(3) as u8;
-                    c.bits.consume(3);
-                }
-                for &sym in implicit {
-                    t.precode_lens[sym as usize] = 0;
+                } else {
+                    tables.precode_lens.fill(0);
+                    for &sym in &PRECODE_LENS_PERMUTATION[..num_explicit_precode_lens] {
+                        refill_bits!();
+                        tables.precode_lens[sym as usize] = c.bits.peek(3) as u8;
+                        c.bits.consume(3);
+                    }
                 }
 
-                if !t.build_precode() {
+                if !tables.build_precode() {
                     bad!();
                 }
 
-                // Decode the litlen and offset codeword lengths.
+                // Decode the litlen and offset codeword lengths, all as runs
+                // (mostly of one): which kind of symbol is next is hard to
+                // predict.
                 let num_lens = num_litlen_syms + num_offset_syms;
-                let lens = &mut t.lens;
+                let mut len_counts: LenCounts = [0; MAX_CODEWORD_LEN + 1];
+                let lens = &mut tables.lens;
+                let mut len = 0;
                 let mut i = 0;
                 while i < num_lens {
-                    if c.bits.avail() < MAX_PRE_CODEWORD_LEN + 7 {
-                        refill_bits!();
-                    }
-
-                    // The precode table has no subtables.
-                    const _: () = assert!(PRECODE_TABLEBITS == MAX_PRE_CODEWORD_LEN);
-                    let entry = t.precode[c.bits.peek(MAX_PRE_CODEWORD_LEN)];
-                    c.bits.consume_entry(entry);
-                    let presym = entry >> 16;
-
-                    if presym < 16 {
-                        // Explicit codeword length.
-                        lens[i] = presym as u8;
-                        i += 1;
-                    } else if presym == 16 {
-                        // Repeat the previous length 3 - 6 times. `lens` has room
-                        // for the worst-case overrun, so always write 6.
-                        let rep_count = 3 + c.bits.peek(2);
-                        c.bits.consume(2);
-                        // Only after the repeat count, as zlib, so that a
-                        // stream cut off before it is truncated.
-                        if i == 0 {
+                    // As many as one refill is sure to have the bits of.
+                    const PER_REFILL: u32 = CONSUMABLE_NBITS / (MAX_PRE_CODEWORD_LEN + 7);
+                    const _: () = assert!(PER_REFILL > 0);
+                    refill_bits!();
+                    for _ in 0..PER_REFILL {
+                        if i >= num_lens {
+                            break;
+                        }
+                        // The precode table has no subtables.
+                        const _: () = assert!(PRECODE_TABLEBITS == MAX_PRE_CODEWORD_LEN);
+                        let entry = tables.precode[c.bits.peek(MAX_PRE_CODEWORD_LEN)];
+                        let run = entry_value(entry, c.bits.buf) & 0xFF;
+                        c.bits.consume_entry(entry);
+                        // Only after the repeat count, as zlib, so that a stream
+                        // cut off before it is truncated.
+                        if i == 0 && entry & PRECODE_REPEAT != 0 {
                             bad!();
                         }
-                        let rep_val = lens[i - 1];
-                        lens[i..i + 6].fill(rep_val);
-                        i += rep_count;
-                    } else if presym == 17 {
-                        // Repeat zero 3 - 10 times.
-                        let rep_count = 3 + c.bits.peek(3);
-                        c.bits.consume(3);
-                        lens[i..i + 10].fill(0);
-                        i += rep_count;
-                    } else {
-                        // Repeat zero 11 - 138 times.
-                        let rep_count = 11 + c.bits.peek(7);
-                        c.bits.consume(7);
-                        lens[i..i + rep_count].fill(0);
-                        i += rep_count;
+                        len = select_unpredictable(
+                            entry & PRECODE_REPEAT != 0,
+                            len,
+                            (entry >> 24) as u8 & 15,
+                        );
+                        // `lens` has room for the worst-case overrun.
+                        lens[i..i + 16].fill(len);
+                        if run > 16 {
+                            lens[i + 16..i + MAX_RUN].fill(len);
+                        }
+                        len_counts[len as usize & 15] += run as u32;
+                        i += run;
                     }
                 }
 
@@ -690,7 +731,16 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
                     bad!();
                 }
 
-                if !t.build_dynamic(num_litlen_syms, num_offset_syms) {
+                let (input_left, cut_off) = steps_input(input, out_len, &c, more_input);
+                // If the input is cut off, the block may go on.
+                let expected = input_left << (2 * u32::from(cut_off));
+                if !t.build_dynamic(
+                    num_litlen_syms,
+                    num_offset_syms,
+                    len_counts,
+                    expected,
+                    WRITE,
+                ) {
                     bad!();
                 }
             } else if block_type == DEFLATE_BLOCKTYPE_UNCOMPRESSED {
@@ -737,7 +787,7 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
                 }
                 c.bits.consume(3);
 
-                t.load_static();
+                t.is_static = true;
             }
         }
 
@@ -777,7 +827,8 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
                 && input.len() - c.in_pos >= FASTLOOP_IN_WINDOW
             {
                 t.widen_litlen();
-                if t.use_steps(t.block_input + input.len() - c.in_pos) {
+                let (input_left, cut_off) = steps_input(input, out_len, &c, more_input);
+                if t.use_steps(input_left, cut_off) {
                     which = Loop::Steps;
                 }
             }
@@ -787,17 +838,79 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
             let mut s = FastState::new(input, output, out_len, &c);
             // Near the end of the output, carry on in (or go straight to)
             // the tail variant, which checks that each match fits instead.
-            let near_end =
-                |s: &FastState<'_>| WRITE && s.out_len - s.out_pos < FASTLOOP_MAX_BYTES_WRITTEN;
+            // So is a small output from the start: two loops cost more.
+            let main_room = if out_len - c.out_pos < SMALL_OUTPUT {
+                SMALL_OUTPUT
+            } else {
+                FASTLOOP_MAX_BYTES_WRITTEN
+            };
+            let near_end = |s: &FastState<'_>| WRITE && s.out_len - s.out_pos < main_room;
             let mut exit = FastExit::Margin;
-            if !near_end(&s) {
-                exit = fastloop(t, &mut s, which);
+            if input.len() - c.in_pos >= FASTLOOP_IN_WINDOW {
+                if !near_end(&s) {
+                    exit = fastloop(t, &mut s, which);
+                }
+                if matches!(exit, FastExit::Margin) && near_end(&s) {
+                    exit = fastloop(t, &mut s, Loop::Tail);
+                }
+                s.finish(&mut c);
+                // If the output ran out instead, that doesn't tell that the
+                // block goes on after the input there is.
+                if input.len() - c.in_pos < 2 * FASTLOOP_IN_WINDOW {
+                    t.block_input += c.in_pos - block_start;
+                }
             }
-            if matches!(exit, FastExit::Margin) && near_end(&s) {
-                exit = fastloop(t, &mut s, Loop::Tail);
+
+            // Too little input left for the fastloop, which small streams are
+            // mostly made of. So carry on in a copy of it with zeros after.
+            if input.len() - c.in_pos < FASTLOOP_IN_WINDOW && matches!(exit, FastExit::Margin) {
+                let mut padded = [0; 2 * FASTLOOP_IN_WINDOW + PAST_INPUT];
+                // A copy of one fixed size, unless there's no more than this.
+                let start = input.len().saturating_sub(FASTLOOP_IN_WINDOW);
+                if let Some(end) = input.last_chunk::<FASTLOOP_IN_WINDOW>() {
+                    padded[..FASTLOOP_IN_WINDOW].copy_from_slice(end);
+                } else {
+                    padded[..input.len()].copy_from_slice(input);
+                }
+                let input_len = input.len() - start;
+                // Where to go on to in the copy, as if zeros came after the input.
+                const WINDOW: usize = FASTLOOP_IN_WINDOW;
+                let ends = if more_input {
+                    // Up to where an iteration seldom needs more than there is,
+                    // or else to where it never does. A stream that ends in this
+                    // input mostly ends before that, as a trailer follows it.
+                    [WINDOW + LIKELY_HELD_BYTES, WINDOW - FASTLOOP_UNHELD_BYTES]
+                } else {
+                    [WINDOW + PAST_INPUT; 2]
+                };
+                for end in ends {
+                    let end = input_len + end;
+                    let mut at = Cursor {
+                        in_pos: c.in_pos - start,
+                        ..c
+                    };
+                    let mut s = FastState::new(&padded[..end], output, out_len, &at);
+                    let which = if near_end(&s) || !t.litlen_is_full() {
+                        Loop::Tail
+                    } else {
+                        Loop::Symbols
+                    };
+                    let padded_exit = fastloop(t, &mut s, which);
+                    s.finish(&mut at);
+                    at.overread += at.in_pos.saturating_sub(input_len);
+                    at.in_pos = start + at.in_pos.min(input_len);
+                    // If that used up bits that aren't there, `c` stays where it
+                    // was, to do this over another way, at last in the generic
+                    // loop, to find out exactly where the input ends.
+                    if !at.consumed_overread() {
+                        (c, exit) = (at, padded_exit);
+                        break;
+                    }
+                    if !more_input {
+                        break;
+                    }
+                }
             }
-            s.finish(&mut c);
-            t.block_input += c.in_pos - block_start;
             match exit {
                 FastExit::EndOfBlock => break 'block_done,
                 FastExit::BadData => bad!(),
@@ -807,7 +920,10 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
             // The generic loop, for when the input or output is near its end.
             // Not usually performance-critical.
             // The litlen main table's mask: the table can't change in the block.
-            let litlen_mask = t.litlen_mask();
+            let (wide, codes) = (t.wide_codes(), t.codes());
+            let litlen_mask = wide.map_or(codes.litlen_mask(), CodeTables::litlen_mask);
+            let litlen = |i| wide.map_or_else(|| codes.litlen(i), |wide| wide.litlen(i));
+            let offset_entry = |i| wide.map_or_else(|| codes.offset(i), |wide| wide.offset(i));
 
             loop {
                 if more_input && c.consumed_overread() {
@@ -818,14 +934,14 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
                     last = (c, Some(is_final_block));
                 }
                 refill_bits!();
-                let mut entry = t.litlen[c.bits.buf & litlen_mask];
+                let mut entry = litlen(c.bits.buf & litlen_mask);
                 let mut saved_bitbuf = c.bits.buf;
                 c.bits.consume_entry(entry);
                 // Literal entries keep the literal in the bits that would
                 // hold the subtable pointer flag.
                 if entry & (HUFFDEC_LITERAL | HUFFDEC_SUBTABLE_POINTER) == HUFFDEC_SUBTABLE_POINTER
                 {
-                    entry = t.litlen[c.bits.subtable_index(entry)];
+                    entry = litlen(c.bits.subtable_index(entry));
                     saved_bitbuf = c.bits.buf;
                     c.bits.consume_entry(entry);
                 }
@@ -850,10 +966,10 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
                 if !can_consume(LENGTH_MAXBITS + OFFSET_MAXBITS) {
                     refill_bits!();
                 }
-                entry = t.offset[c.bits.peek(OFFSET_TABLEBITS)];
+                entry = offset_entry(c.bits.peek(OFFSET_TABLEBITS));
                 if entry & HUFFDEC_EXCEPTIONAL != 0 {
                     c.bits.consume(OFFSET_TABLEBITS);
-                    entry = t.offset[c.bits.subtable_index(entry)];
+                    entry = offset_entry(c.bits.subtable_index(entry));
                     if !can_consume(OFFSET_MAXBITS) {
                         refill_bits!();
                     }

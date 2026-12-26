@@ -105,6 +105,14 @@ impl HeaderParser {
                 Field::Fixed => match format {
                     Format::Deflate => self.field = Field::Done,
                     Format::Zlib => {
+                        // Usually all there, and fine.
+                        if let (0, Some(&hdr)) = (self.buf_len, input[*ip..].first_chunk()) {
+                            if zlib_header(hdr).is_ok() {
+                                *ip += 2;
+                                self.field = Field::Done;
+                                return Ok(true);
+                            }
+                        }
                         if !self.collect(input, ip, 2) {
                             return Ok(false);
                         }

@@ -1115,6 +1115,19 @@ fn checksum_mismatch_is_reported() {
             Err(Error::ChecksumMismatch),
             "{format:?}"
         );
+
+        // All of it counts as read, whether in one piece or two.
+        for cut in [0, c.len() - 9] {
+            let mut d = Decoder::new(format);
+            let mut buf = [0; 100];
+            let read = d.decompress(&c[..cut], &mut buf, false).unwrap().consumed;
+            assert_eq!(
+                d.decompress(&c[read..], &mut buf, false),
+                Err(Error::ChecksumMismatch),
+                "{format:?}"
+            );
+            assert_eq!((d.total_in(), d.total_out()), (c.len() as u64, 16));
+        }
     }
 }
 
