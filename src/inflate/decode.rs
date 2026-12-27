@@ -501,6 +501,30 @@ fn run_bmi2<const RESUMABLE: bool, const WRITE: bool>(
     )
 }
 
+/// Decodes a stream that is a single stored block, as a small one that doesn't
+/// compress mostly is, if `input` is one with room for its output. Without the
+/// decode loop around it, which takes longer to set up than such a copy.
+#[inline(always)]
+pub(super) fn stored_stream<const WRITE: bool>(
+    input: &[u8],
+    output: &mut [u8],
+    out_len: usize,
+) -> Option<Status> {
+    let (&[first, l0, l1, n0, n1], data) = input.split_first_chunk()?;
+    let len = u16::from_le_bytes([l0, l1]);
+    // The last block's bit, a stored block's type, and the lengths.
+    if first & 7 != 1 || len != !u16::from_le_bytes([n0, n1]) {
+        return None;
+    }
+    let data = data.get(..len.into())?;
+    if WRITE {
+        output.get_mut(..data.len())?.copy_from_slice(data);
+    } else if data.len() > out_len {
+        return None;
+    }
+    Some(Status::Done(5 + data.len(), data.len()))
+}
+
 /// The decoder behind [`run`], given the compiled fastloops to call.
 #[inline(always)]
 fn decompress<const RESUMABLE: bool, const WRITE: bool>(

@@ -241,7 +241,9 @@ impl<const WRITE: bool> Core<WRITE> {
         }
         let out_len = self.out_len(buf);
         let (t, body) = (&mut self.tables, &input[start..]);
-        let r = if end {
+        let r = if let Some(done) = decode::stored_stream::<WRITE>(body, buf, out_len) {
+            Ok(done)
+        } else if end {
             decode::run::<false, WRITE>(t, body, buf, out_len, None, false)
         } else {
             decode::run::<true, WRITE>(t, body, buf, out_len, None, true)
