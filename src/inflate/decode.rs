@@ -346,6 +346,8 @@ const LIKELY_HELD_BYTES: usize = PAST_INPUT / 2;
 
 /// Output that is left to the `TAIL` fastloop alone.
 const SMALL_OUTPUT: usize = 1000;
+/// Likewise, input of a static block.
+const SMALL_STATIC_INPUT: usize = 256;
 
 /// The decoder state that [`symbol_loop`] runs on: a position in an input and
 /// an output buffer.
@@ -811,7 +813,7 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
                 }
                 c.bits.consume(3);
 
-                t.is_static = true;
+                t.start_static();
             }
         }
 
@@ -862,13 +864,16 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
             let mut s = FastState::new(input, output, out_len, &c);
             // Near the end of the output, carry on in (or go straight to)
             // the tail variant, which checks that each match fits instead.
-            // So is a small output from the start: two loops cost more.
+            // So is a small output from the start: two loops cost more. And a
+            // small static block, whose literals that variant decodes faster.
             let main_room = if out_len - c.out_pos < SMALL_OUTPUT {
                 SMALL_OUTPUT
             } else {
                 FASTLOOP_MAX_BYTES_WRITTEN
             };
-            let near_end = |s: &FastState<'_>| WRITE && s.out_len - s.out_pos < main_room;
+            let small = t.is_static && input.len() - c.in_pos < SMALL_STATIC_INPUT;
+            let near_end =
+                |s: &FastState<'_>| WRITE && (small || s.out_len - s.out_pos < main_room);
             let mut exit = FastExit::Margin;
             if input.len() - c.in_pos >= FASTLOOP_IN_WINDOW {
                 if !near_end(&s) {

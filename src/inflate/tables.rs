@@ -619,6 +619,9 @@ pub(super) struct Tables {
     dynamic: Option<Dynamic>,
     /// Whether the current block uses the static codes, not `dynamic`.
     pub(super) is_static: bool,
+    /// Whether the step table is for the static codes. It stays so until the
+    /// next dynamic block.
+    static_steps: bool,
     /// Whether the last dynamic block's codes are in the step table's memory,
     /// as [`WideCodes`], not in `dynamic`.
     wide: bool,
@@ -720,6 +723,7 @@ impl Tables {
         Tables {
             dynamic: None,
             is_static: false,
+            static_steps: false,
             wide: false,
             worth: Worth::NONE,
             block_input: 0,
@@ -758,7 +762,7 @@ impl Tables {
         }
     }
 
-    /// The last dynamic block's codes and step table, if there are any. Both
+    /// The step table and the codes that go with it, if there are any. Both
     /// are at fixed places in `self`, so using them takes no more registers.
     #[inline(always)]
     pub(super) fn steps(&self) -> Option<(&Codes, &StepTable)> {
@@ -781,9 +785,19 @@ impl Tables {
     /// step table, which is built then. `cut_off` is as for `Worth::pays_off`.
     #[inline(always)]
     pub(super) fn use_steps(&mut self, input: usize, cut_off: bool) -> bool {
-        // Not a static block: its codewords are so long that hardly any two
-        // fit in one step.
-        let (true, false, Some(dynamic)) = (HAS_STEPS, self.is_static, &mut self.dynamic) else {
+        if !HAS_STEPS {
+            return false;
+        }
+        if self.is_static {
+            if !self.static_steps {
+                if !Worth::STATIC.pays_off(input, self.block_input, cut_off) {
+                    return false;
+                }
+                self.build_static_steps();
+            }
+            return true;
+        }
+        let Some(dynamic) = &mut self.dynamic else {
             return false;
         };
         if !self.step_table.as_ref().is_some_and(|table| table.ready) {
@@ -807,6 +821,33 @@ impl Tables {
         self.step_table.as_ref().is_some_and(|table| table.useful)
     }
 
+    /// Builds the step table for the static codes, which go to `dynamic` for
+    /// [`steps`](Self::steps).
+    #[inline(never)]
+    fn build_static_steps(&mut self) {
+        let dynamic = cleared(&mut self.dynamic, Dynamic::new);
+        dynamic.codes.clone_from(&STATIC_CODES);
+        // By length: of 7, 8 and 9 bits.
+        let sorted = (256..280).chain(0..144).chain(280..288).chain(144..256);
+        for (to, sym) in dynamic.sorted_syms.iter_mut().zip(sorted) {
+            *to = sym;
+        }
+        let (litlen_lens, offset_lens) = STATIC_LENS.split_at(NUM_LITLEN_SYMS);
+        cleared(&mut self.step_table, StepTable::new).build(
+            &dynamic.sorted_syms,
+            litlen_lens,
+            offset_lens,
+        );
+        self.static_steps = true;
+    }
+
+    /// Starts a block with the static codes.
+    #[inline(always)]
+    pub(super) fn start_static(&mut self) {
+        self.is_static = true;
+        self.block_input = 0;
+    }
+
     /// Builds the litlen and offset tables from the first `num_litlen_syms`
     /// and the next `num_offset_syms` of `lens`, which `len_counts` counts.
     /// Returns whether they make valid codes. `expected` is about how many
@@ -822,6 +863,7 @@ impl Tables {
         may_widen: bool,
     ) -> bool {
         self.is_static = false;
+        self.static_steps = false;
         self.wide = false;
         self.block_input = 0;
         if let Some(table) = &mut self.step_table {

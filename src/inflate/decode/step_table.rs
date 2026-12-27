@@ -18,8 +18,8 @@
 //! steps between refills.
 
 use super::super::tables::{
-    count_lens, double, Entry, LITLEN_DECODE_RESULTS, MAX_CODEWORD_LEN, NUM_OFFSET_SYMS,
-    OFFSET_DECODE_RESULTS,
+    count_lens, double, Entry, LITLEN_DECODE_RESULTS, MAX_CODEWORD_LEN, NUM_LITLEN_SYMS,
+    NUM_OFFSET_SYMS, OFFSET_DECODE_RESULTS,
 };
 
 /// Whether this target uses the table. Without it, it has no entries.
@@ -148,6 +148,12 @@ pub(in crate::inflate) struct Worth {
 
 impl Worth {
     pub(in crate::inflate) const NONE: Self = Worth { saves: 0, cost: 0 };
+    /// Of a static block, by timing streams of 1 to 8 KB: it takes 2,800 bytes
+    /// of input.
+    pub(in crate::inflate) const STATIC: Self = Worth {
+        saves: 1,
+        cost: 2_800,
+    };
 
     /// What a step saves is mostly a branch per match that is hard to predict,
     /// so it depends on the codespace that lengths have. A fifth is for what
@@ -274,8 +280,11 @@ impl StepTable {
             return;
         }
         // A bigger copy pays if the lengths that only it can do come up once
-        // in 32 or more: 35 to 66 for the biggest, 17 to 34 for the next.
-        self.copy = if share(litlen_lens, 273..277) >= SHARE_ALL / 32 {
+        // in 32 or more: 35 to 66 for the biggest, 17 to 34 for the next. The
+        // static code has codewords too long for a step of any of those.
+        self.copy = if litlen_lens.len() == NUM_LITLEN_SYMS {
+            SHORT_COPY
+        } else if share(litlen_lens, 273..277) >= SHARE_ALL / 32 {
             LONGEST_COPY
         } else if share(litlen_lens, 268..273) >= SHARE_ALL / 32 {
             LONG_COPY
@@ -349,13 +358,13 @@ impl StepTable {
                 code += 1;
                 let head = codeword as u32;
                 match sym {
-                    ..256 => {
+                    0..=255 => {
                         let word = Step::literal_word(1, total) | sym as u32;
                         self.put(codeword, total as u8, word);
                         literals[num_literals & 255] = head | (sym as u32) << 16;
                         num_literals += 1;
                     }
-                    257.. => {
+                    257..=285 => {
                         let result = LITLEN_DECODE_RESULTS[sym];
                         let used = total + (result & 0xFF) as usize;
                         let word = Step::value_word(result >> 16, total, 0);
@@ -371,8 +380,8 @@ impl StepTable {
                             }
                         }
                     }
-                    // The end of the block.
-                    256 => self.put(codeword, OTHER as u8, 0),
+                    // The end of the block, or an invalid symbol.
+                    _ => self.put(codeword, OTHER as u8, 0),
                 }
                 next = syms.next();
             }
@@ -523,7 +532,7 @@ mod tests {
         let mut long = 0;
         // One for all, to see that nothing is left over from the block before.
         let mut t = Tables::new();
-        for _ in 0..if cfg!(miri) { 2 } else { 400 } {
+        for round in 0..if cfg!(miri) { 2 } else { 400 } {
             let (n, m) = (2 + rng() % 284, 2 + rng() % 28);
             let mut lens = random_lens(&mut rng, 286, n);
             if rng().is_multiple_of(2) {
@@ -541,8 +550,15 @@ mod tests {
             lens.extend(random_lens(&mut rng, 30, m));
             t.dynamic().lens[..lens.len()].copy_from_slice(&lens);
             assert!(t.build_dynamic(num_litlen_syms, 30, count_lens(&lens), 0, rng() % 2 == 0));
+            if round % 100 == 1 {
+                // The static codes, after others.
+                t.start_static();
+            }
             t.widen_litlen();
-            t.use_steps(1 << 20, false);
+            assert_eq!(
+                t.use_steps(1 << 20, false),
+                t.step_table.as_ref().unwrap().useful
+            );
             let c = t.step_table.as_ref().unwrap();
             if !c.useful {
                 continue;

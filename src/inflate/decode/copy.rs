@@ -105,7 +105,18 @@ pub(super) fn copy_match_tail(output: &mut [u8], dst: usize, offset: usize, leng
             return;
         }
     }
-    copy_match_slow(output, dst, offset, length);
+    copy_other_match(output, dst, offset, length);
+}
+
+/// [`copy_match_tail`] for what is long or close, which in a small stream is
+/// rare enough that a call costs less than having this in the loop.
+#[inline(never)]
+fn copy_other_match(output: &mut [u8], dst: usize, offset: usize, length: usize) {
+    if output.len() - dst >= MATCH_SPAN {
+        copy_match(output, dst, offset, length);
+    } else {
+        copy_match_slow(output, dst, offset, length);
+    }
 }
 
 /// Copies the `length`-byte match at `offset` back to `output[dst..]`

@@ -1,5 +1,5 @@
-//! The fastloop that decodes one symbol at a time, for small and static blocks
-//! and the end of the output, and for all blocks on 32-bit targets.
+//! The fastloop that decodes one symbol at a time, for small blocks and the end
+//! of the output, and for all blocks on 32-bit targets.
 
 use super::*;
 
@@ -112,6 +112,9 @@ fn symbol_loop<C: CodeTables, const WRITE: bool, const TAIL: bool>(
     } else {
         bitmask(C::LITLEN_BITS) as usize
     };
+    // Whether to look up two literals of the static code at once. Longer blocks
+    // go to the main variant, where that is slower.
+    let literal_pairs = TAIL && C::STATIC && EXTRA_LITERALS;
     // The input not yet refilled from.
     let mut rest = &input[in_pos..];
 
@@ -180,7 +183,7 @@ fn symbol_loop<C: CodeTables, const WRITE: bool, const TAIL: bool>(
                 break 'done FastExit::Margin;
             }
             'next: {
-                if C::STATIC && EXTRA_LITERALS && entry & HUFFDEC_LITERAL != 0 {
+                if literal_pairs && entry & HUFFDEC_LITERAL != 0 {
                     // A static literal's codeword has 8 or 9 bits, so look up
                     // what comes after either at once, not after its lookup.
                     // Adding its bits to those of the entry spares doing so
@@ -230,7 +233,7 @@ fn symbol_loop<C: CodeTables, const WRITE: bool, const TAIL: bool>(
                 saved_bitbuf = bits.buf;
                 bits.consume_entry(entry);
 
-                if !(C::STATIC && EXTRA_LITERALS) && entry & HUFFDEC_LITERAL != 0 {
+                if !literal_pairs && entry & HUFFDEC_LITERAL != 0 {
                     // A literal that needed no subtable. On 64-bit,
                     // decode up to two more right away.
                     if EXTRA_LITERALS {
