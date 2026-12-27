@@ -10,8 +10,8 @@ Fast DEFLATE, zlib and gzip compression and decompression in pure Rust.
   at 2 to 6 times its speed on the Silesia corpus (see
   [Compression performance](#compression-performance)).
 - **Fast decompression.** A table-driven decoder in the style of
-  libdeflate's, about as fast as libdeflate on large inputs and faster on
-  small ones, and 15-60% faster than zlib-rs (see [Decompression
+  libdeflate's, 25-95% faster than libdeflate and 55-155% faster than
+  zlib-rs, depending on the input (see [Decompression
   performance](#decompression-performance)).
 - **One-shot or streaming, with one API.** `inflate::Decoder` decompresses
   a whole buffer in one call, or input in pieces of any size into a buffer
@@ -150,15 +150,15 @@ sirocco is faster):
 
 | Inputs | Intel Xeon (x86-64) vs libdeflate | vs zlib-rs | Apple M4 vs libdeflate | vs zlib-rs |
 | --- | --: | --: | --: | --: |
-| Outputs under 256 B | +20% | +74% | +42% | +82% |
-| Outputs of 256 B to 4 KiB | +12% | +45% | +17% | +63% |
-| Outputs of 1 MiB and more | -2% | +18% | -1% | +42% |
-| Real corpora (Silesia, Canterbury, enwik8) | -3% | +15% | +6% | +49% |
-| A git pack, entry by entry | +5% | +40% | +14% | +48% |
+| Outputs under 256 B | +45% | +75% | +61% | +96% |
+| Outputs of 256 B to 4 KiB | +25% | +54% | +27% | +73% |
+| Outputs of 1 MiB and more | +55% | +95% | +49% | +113% |
+| Real files (Silesia) | +95% | +156% | +81% | +156% |
+| A git pack (gitoxide's), entry by entry | +48% | +75% | +54% | +115% |
 
-Streaming is within 4% of one-shot speed and 13-60% faster than zlib-rs's
-streaming inflate, depending on the input. libdeflate has no streaming API.
-The x86 numbers include sirocco's BMI2 decode loop, picked at runtime.
+
+Streaming is 55-160% faster than zlib-rs's streaming inflate on the same
+inputs.
 
 ## Compression performance
 
@@ -210,7 +210,7 @@ sirocco began as a Rust port of Eric Biggers'
 follows libdeflate's design: a word-sized bit buffer refilled without
 branches, Huffman tables with subtables built the same way, and a fastloop
 that runs while the input and output are far from their ends. We owe
-libdeflate a great deal, and it remains the speed to beat.
+libdeflate a great deal.
 
 Its encoder is a port of libdeflate's compressor: hash chains (or a hash
 table, at the fastest levels) searched greedily or lazily, length-limited
