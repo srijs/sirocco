@@ -98,7 +98,11 @@ if [ -n "$base" ]; then
   base_rev=$(git -C "$root" rev-parse --short "$base^{commit}")
   rm -rf "$bench/base"
   mkdir -p "$bench/base"
-  git -C "$root" archive "$base_rev" Cargo.toml README.md src | tar -x -C "$bench/base"
+  # Without its build script, a library builds, but without what that turns on.
+  # Older revisions have none.
+  base_files=(README.md src)
+  [ -z "$(git -C "$root" ls-tree --name-only "$base_rev" build.rs)" ] || base_files+=(build.rs)
+  git -C "$root" archive "$base_rev" Cargo.toml "${base_files[@]}" | tar -x -C "$bench/base"
   # `tar` keeps the commit's mtimes, which can look older than the last
   # build of another base; touch them so cargo rebuilds.
   find "$bench/base" -type f -exec touch {} +
@@ -150,9 +154,10 @@ if [ "$orders" = 2 ]; then
   rm -rf "$swap" "$bench/runner-swap"
   mkdir -p "$swap/tree/crates" "$swap/new"
   cp "$root/Cargo.toml" "$swap/tree/"
-  git -C "$root" archive "$base_rev" README.md src | tar -x -C "$swap/tree"
+  git -C "$root" archive "$base_rev" "${base_files[@]}" | tar -x -C "$swap/tree"
   (cd "$root/crates" && tar -c --exclude=target compare) | tar -x -C "$swap/tree/crates"
   cp -R "$root/Cargo.toml" "$root/README.md" "$root/src" "$swap/new/"
+  [ ! -e "$root/build.rs" ] || cp "$root/build.rs" "$swap/new/"
   find "$swap" -type f -exec touch {} +
   sed -i.orig -e 's/^name = "sirocco"$/name = "sirocco_base"/' \
     -e '/^members = /d' "$swap/new/Cargo.toml"
