@@ -404,7 +404,7 @@ fn symbol_loop<C: CodeTables, const WRITE: bool, const TAIL: bool>(
                         // to spare.
                         copy_match_tail(output, out_pos, offset, length);
                     } else {
-                        copy_match(output, out_pos, offset, length);
+                        copy_match_fast(output, out_pos, offset, length);
                     }
                 }
                 // Last, so that fewer values need a register across the copy.

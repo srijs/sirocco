@@ -35,8 +35,6 @@ pub(super) fn step_loop_bmi2<const WRITE: bool, const COPY: usize>(
 /// What [`step_loop()`] copies at once of a match that isn't a step. Few
 /// are longer, and so the branch for those is easy to predict.
 const FIRST_COPY: usize = 96;
-/// The farthest that a match can reach back.
-const MAX_OFFSET: usize = 32768;
 /// The size of the output window that [`step_loop()`] works in, if the
 /// output is that big. It starts `MAX_OFFSET` before the output position, so
 /// that every match starts in it. That needs no check then, and an index
@@ -393,17 +391,13 @@ fn step_loop<const WRITE: bool, const COPY: usize, const FAR: bool>(
             refill!();
             used += next;
             if WRITE {
-                // Loaded before any of it is stored, so only a match that
-                // overlaps itself needs the other way.
-                if offset >= length {
+                if offset >= length && length <= FIRST_COPY {
+                    // Loaded before any of it is stored, as it doesn't overlap.
                     let first: [u8; FIRST_COPY] = *window[pos - offset..].first_chunk().unwrap();
                     window[pos..][..FIRST_COPY].copy_from_slice(&first);
-                    if length <= FIRST_COPY {
-                        pos += length;
-                        continue;
-                    }
+                } else {
+                    copy_match(window, pos, offset, length);
                 }
-                copy_match(window, pos, offset, length);
             }
             pos += length;
         }

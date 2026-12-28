@@ -14,7 +14,7 @@
 
 use super::tables::*;
 use super::Error;
-use copy::{copy_match, copy_match_slow, copy_match_tail};
+use copy::{copy_match, copy_match_fast, copy_match_slow, copy_match_tail};
 use core::hint::select_unpredictable;
 use step_table::{HAS_STEPS, LONGEST_COPY, LONG_COPY, SHORT_COPY};
 #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2"), feature = "std"))]
@@ -53,6 +53,9 @@ const fn can_consume(n: u32) -> bool {
 const fn can_consume_and_then_preload(consume: u32, preload: u32) -> bool {
     CONSUMABLE_NBITS >= consume && FASTLOOP_PRELOADABLE_NBITS >= consume + preload
 }
+
+/// The farthest that a match can reach back.
+const MAX_OFFSET: usize = 32768;
 
 /// Worst-case output bytes written per fastloop iteration: two literals, or up
 /// to four of the static code, a max-length match, and the word-copy overrun.
