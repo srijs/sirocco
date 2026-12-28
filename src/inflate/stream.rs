@@ -240,17 +240,18 @@ impl<const WRITE: bool> Core<WRITE> {
             self.total_in = start as u64;
         }
         let out_len = self.out_len(buf);
-        let (t, body) = (&mut self.tables, &input[start..]);
+        let (t, resume) = (&mut self.tables, &mut self.resume);
+        let body = &input[start..];
         let r = if let Some(done) = decode::stored_stream::<WRITE>(body, buf, out_len) {
             Ok(done)
         } else if end {
-            decode::run::<false, WRITE>(t, body, buf, out_len, None, false)
+            decode::run::<WRITE>(t, body, buf, out_len, resume, None, false)
         } else {
-            decode::run::<true, WRITE>(t, body, buf, out_len, None, true)
+            decode::run::<WRITE>(t, body, buf, out_len, resume, None, true)
         }?;
         let (written, used) = match &r {
             Status::Done(consumed, written) => (*written, start + consumed),
-            Status::Full(r) => (r.out_pos(), start + r.in_pos()),
+            Status::Full => (self.resume.out_pos(), start + self.resume.in_pos()),
         };
         let mut check = Self::new_check(format);
         if format != Format::Deflate {
@@ -281,7 +282,7 @@ impl<const WRITE: bool> Core<WRITE> {
                     });
                 }
             },
-            Status::Full(r) => Some(r),
+            Status::Full => Some(self.resume.clone()),
         };
         self.carry_on(input, used, resume, check, written)
     }
@@ -411,18 +412,15 @@ impl<const WRITE: bool> Core<WRITE> {
             };
             let r = if let Some(done) = stored {
                 done
-            } else if fresh && end {
-                // All input is here: the one-shot loop.
-                decode::run::<false, WRITE>(&mut self.tables, rest, buf, out_len, None, false)?
             } else {
-                self.resume.rebase(self.pos);
-                let resume = &self.resume;
-                decode::run::<true, WRITE>(
+                self.resume.rebase();
+                decode::run::<WRITE>(
                     &mut self.tables,
                     rest,
                     buf,
                     out_len,
-                    Some(resume),
+                    &mut self.resume,
+                    Some(self.pos),
                     !end,
                 )?
             };
@@ -432,10 +430,9 @@ impl<const WRITE: bool> Core<WRITE> {
                     *ip += consumed;
                     Step::Done
                 }
-                Status::Full(r) => {
-                    self.output(buf, r.out_pos());
-                    let pos = r.in_pos();
-                    self.resume = r;
+                Status::Full => {
+                    self.output(buf, self.resume.out_pos());
+                    let pos = self.resume.in_pos();
                     if self.resume.needs_input() {
                         self.keep(&rest[pos..])?;
                         *ip = input.len();
@@ -456,13 +453,14 @@ impl<const WRITE: bool> Core<WRITE> {
         self.carry[old..old + take].copy_from_slice(&rest[..take]);
         self.carry_len = old + take;
         let more = !end || take < rest.len();
-        self.resume.rebase(self.pos);
-        let r = decode::run::<true, WRITE>(
+        self.resume.rebase();
+        let r = decode::run::<WRITE>(
             &mut self.tables,
             &self.carry[..self.carry_len],
             buf,
             out_len,
-            Some(&self.resume),
+            &mut self.resume,
+            Some(self.pos),
             more,
         )?;
         Ok(match r {
@@ -471,15 +469,14 @@ impl<const WRITE: bool> Core<WRITE> {
                 self.unload_carry(consumed, old, ip);
                 Step::Done
             }
-            Status::Full(r) => {
-                self.output(buf, r.out_pos());
-                let pos = r.in_pos();
-                if r.needs_input() && (pos < old || take == rest.len()) {
+            Status::Full => {
+                self.output(buf, self.resume.out_pos());
+                let pos = self.resume.in_pos();
+                let needs_input = self.resume.needs_input();
+                if needs_input && (pos < old || take == rest.len()) {
                     // Still short of input: keep all of it.
                     self.drain_carry(pos);
                     *ip += take;
-                    // The next call rebases it on the carry.
-                    self.resume = r;
                     if take > 0 && take < rest.len() {
                         return Ok(Step::Continue);
                     }
@@ -489,9 +486,7 @@ impl<const WRITE: bool> Core<WRITE> {
                     }
                     Step::NeedInput
                 } else {
-                    let needs_input = r.needs_input();
                     self.unload_carry(pos, old, ip);
-                    self.resume = r;
                     if needs_input {
                         // Past the carry: go on from `input`.
                         Step::Continue

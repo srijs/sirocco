@@ -32,7 +32,7 @@ use core::fmt;
 #[cfg(feature = "alloc")]
 use crate::Format;
 #[cfg(feature = "alloc")]
-use decode::Status;
+use decode::{Resume, Status};
 #[cfg(feature = "alloc")]
 use tables::Tables;
 #[cfg(feature = "alloc")]
@@ -188,7 +188,7 @@ impl VecDecoder {
     ) -> Result<usize, Error> {
         let room = max_len - start;
         let mut len = guess.min(room);
-        let mut resume = None;
+        let (mut resume, mut carry_on) = (Resume::START, None);
         loop {
             if out.capacity() == 0 {
                 // `vec!` gets zeroed pages straight from the allocator,
@@ -198,26 +198,27 @@ impl VecDecoder {
             } else {
                 out.resize(start + len, 0);
             }
-            match decode::run::<true, true>(
+            match decode::run::<true>(
                 &mut self.tables,
                 input,
                 &mut out[start..],
                 len,
-                resume.as_ref(),
+                &mut resume,
+                carry_on,
                 false,
             )? {
                 Status::Done(consumed, written) => {
                     out.truncate(start + written);
                     return Ok(consumed);
                 }
-                Status::Full(_) if len == room => {
+                Status::Full if len == room => {
                     return Err(Error::InsufficientSpace);
                 }
                 // Carry on into a bigger buffer. Matches refer back into the
                 // output itself, so moving it is fine.
-                Status::Full(r) => {
-                    len = next_len(len, r.in_pos(), input.len()).min(room);
-                    resume = Some(r);
+                Status::Full => {
+                    len = next_len(len, resume.in_pos(), input.len()).min(room);
+                    carry_on = Some(resume.out_pos());
                 }
             }
         }

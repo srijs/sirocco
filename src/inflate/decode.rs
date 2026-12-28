@@ -178,6 +178,20 @@ impl Cursor {
         self.overread > self.whole_bytes()
     }
 
+    /// Refills to at least `CONSUMABLE_NBITS` consumable bits, reading zeros
+    /// past the end of the input. Returns whether those are few enough to go on.
+    #[inline(always)]
+    fn refill(&mut self, input: &[u8]) -> bool {
+        if let Some(word) = input.get(self.in_pos..self.in_pos + WORDBYTES) {
+            let word = BitBuf::from_le_bytes(word.try_into().unwrap());
+            self.in_pos += WORDBYTES - 1 - self.bits.refill(word);
+            true
+        } else {
+            *self = refill_at_end(input, *self);
+            self.overread <= WORDBYTES
+        }
+    }
+
     /// Gives back the whole bytes in the bit buffer, so that `in_pos` is the
     /// next byte boundary, and empties it.
     fn align_to_byte(&mut self) {
@@ -256,13 +270,10 @@ impl Resume {
         self.at.out_pos
     }
 
-    /// Moves the input position to 0 and the output position to `out_pos`,
-    /// for carrying on with input that starts at the stopping point and a
-    /// buffer that holds the same recent output (at least the last 32 KiB)
-    /// before `out_pos`.
-    pub(super) fn rebase(&mut self, out_pos: usize) {
+    /// Moves the input position to 0, for carrying on with input that starts
+    /// at the stopping point.
+    pub(super) fn rebase(&mut self) {
         self.at.in_pos = 0;
-        self.at.out_pos = out_pos;
     }
 
     /// Whether it stopped because the input ran out.
@@ -278,7 +289,7 @@ pub(super) enum Status {
     Done(usize, usize),
     /// The output buffer filled up, or (with `more_input`) the input ran
     /// out; [`Resume::needs_input`] says which.
-    Full(Resume),
+    Full,
 }
 
 /// Which fastloop to run.
@@ -346,8 +357,8 @@ const LIKELY_HELD_BYTES: usize = PAST_INPUT / 2;
 
 /// Output that is left to the `TAIL` fastloop alone.
 const SMALL_OUTPUT: usize = 1000;
-/// Likewise, input of a static block.
-const SMALL_STATIC_INPUT: usize = 256;
+/// Likewise, input of a static block or one with a small code.
+const SMALL_INPUT: usize = 256;
 
 /// The decoder state that [`symbol_loop`] runs on: a position in an input and
 /// an output buffer.
@@ -395,112 +406,50 @@ fn steps_input(input: &[u8], out_len: usize, c: &Cursor, more_input: bool) -> (u
     (left.min(room), more_input && left <= room)
 }
 
-/// Runs the fastloop `$which`, given the compiled copies to call.
-macro_rules! run_loop {
-    ($symbol_loop:ident, $step_loop:ident, $t:ident, $s:ident, $which:ident) => {
-        match $which {
-            Loop::Tail => match $t.wide_codes() {
-                _ if WRITE && HAS_STEPS && $t.is_static => {
-                    $symbol_loop::<_, WRITE, true>(&StaticCodes, $s)
-                }
-                Some(codes) if WRITE => $symbol_loop::<_, WRITE, true>(codes, $s),
-                _ => $symbol_loop::<_, WRITE, true>($t.codes(), $s),
-            },
-            Loop::Steps if HAS_STEPS => match $t.step_table.as_ref().map(|table| table.copy) {
-                Some(LONG_COPY) if WRITE => $step_loop::<WRITE, LONG_COPY>($t, $s),
-                Some(LONGEST_COPY) if WRITE => $step_loop::<WRITE, LONGEST_COPY>($t, $s),
-                _ => $step_loop::<WRITE, SHORT_COPY>($t, $s),
-            },
-            _ => match $t.wide_codes() {
-                _ if WRITE && HAS_STEPS && $t.is_static => {
-                    $symbol_loop::<_, WRITE, false>(&StaticCodes, $s)
-                }
-                Some(codes) if WRITE => $symbol_loop::<_, WRITE, false>(codes, $s),
-                _ => $symbol_loop::<_, WRITE, false>($t.codes(), $s),
-            },
-        }
-    };
-}
-
-/// Decompresses one DEFLATE stream from `input` into `output`, with the
-/// best compiled version of the decode loop for this CPU.
+/// Whether to run what is compiled with BMI2, which turns the variable-width
+/// bit extractions into `bzhi` / `shrx`. libdeflate does the same.
 ///
-/// Without `WRITE`, nothing is written and `output` must be empty: it only
-/// finds where the stream ends and how long its output is, up to `out_len`.
-/// With `WRITE`, `out_len` is ignored.
-///
-/// A full output returns [`Status::Full`] with the output filled completely
-/// (a match that doesn't fit is split). Input that ends early is
-/// [`Truncated`](Error::Truncated).
-///
-/// With `RESUMABLE`, `resume` carries on from where an earlier call with the
-/// same tables stopped: `input` must continue the stream at the resume
-/// point's input position, `output` must hold the output written so far (at
-/// least its last 32 KiB) before its output position, and the tables must
-/// not have been used since. Without it, `resume` must be `None` and the
-/// input all there; its pauses can be carried on from with `RESUMABLE`.
-///
-/// With `RESUMABLE` and `more_input`, `input` may be followed by more of the
-/// stream, so instead of reading past its end (as implicit zero bytes) the
-/// decode stops at the last symbol or block boundary it could fully decode.
-///
-/// Building with `RUSTFLAGS="--cfg sirocco_no_bmi2"` skips the BMI2 loops,
-/// so benchmarks can time the default loop on a CPU that has BMI2.
-#[inline]
-pub(super) fn run<const RESUMABLE: bool, const WRITE: bool>(
-    t: &mut Tables,
-    input: &[u8],
-    output: &mut [u8],
-    out_len: usize,
-    resume: Option<&Resume>,
-    more_input: bool,
-) -> Result<Status, Error> {
-    #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2"), feature = "std"))]
-    {
-        if !cfg!(sirocco_no_bmi2)
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("sse4.1")
-        {
-            // SAFETY: the CPU supports BMI2 and SSE4.1.
-            return unsafe {
-                run_bmi2::<RESUMABLE, WRITE>(t, input, output, out_len, resume, more_input)
-            };
-        }
-    }
-    decompress::<RESUMABLE, WRITE>(
-        t,
-        input,
-        output,
-        out_len,
-        resume,
-        more_input,
-        |t, s, which| run_loop!(symbol_loop_default, step_loop_default, t, s, which),
-    )
-}
-
-/// [`run`] compiled with BMI2, which turns the variable-width bit extractions
-/// into `bzhi` / `shrx`. libdeflate does the same.
+/// Building with `RUSTFLAGS="--cfg sirocco_no_bmi2"` skips it, so benchmarks can
+/// time the default loops on a CPU that has BMI2.
 #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2"), feature = "std"))]
-#[target_feature(enable = "bmi2,sse4.1")]
-fn run_bmi2<const RESUMABLE: bool, const WRITE: bool>(
-    t: &mut Tables,
-    input: &[u8],
-    output: &mut [u8],
-    out_len: usize,
-    resume: Option<&Resume>,
-    more_input: bool,
-) -> Result<Status, Error> {
-    // The closure inherits BMI2 from this function, so it can call
-    // `symbol_loop_bmi2` safely.
-    decompress::<RESUMABLE, WRITE>(
-        t,
-        input,
-        output,
-        out_len,
-        resume,
-        more_input,
-        |t, s, which| run_loop!(symbol_loop_bmi2, step_loop_bmi2, t, s, which),
-    )
+#[inline(always)]
+fn use_bmi2() -> bool {
+    !cfg!(sirocco_no_bmi2)
+        && std::is_x86_feature_detected!("bmi2")
+        && std::is_x86_feature_detected!("sse4.1")
+}
+
+/// Runs the fastloop `which`, compiled for this CPU.
+#[inline(never)]
+fn fastloop<const WRITE: bool>(t: &Tables, s: &mut FastState<'_>, which: Loop) -> FastExit {
+    macro_rules! run_loop {
+        ($symbol_loop:ident, $step_loop:ident) => {
+            match which {
+                Loop::Tail => match t.wide_codes() {
+                    _ if WRITE && HAS_STEPS && t.is_static => {
+                        $symbol_loop::<_, WRITE, true>(&StaticCodes, s)
+                    }
+                    Some(codes) if WRITE => $symbol_loop::<_, WRITE, true>(codes, s),
+                    _ => $symbol_loop::<_, WRITE, true>(t.codes(), s),
+                },
+                Loop::Steps if HAS_STEPS => match t.step_table.as_ref().map(|table| table.copy) {
+                    Some(LONG_COPY) if WRITE => $step_loop::<WRITE, LONG_COPY>(t, s),
+                    Some(LONGEST_COPY) if WRITE => $step_loop::<WRITE, LONGEST_COPY>(t, s),
+                    _ => $step_loop::<WRITE, SHORT_COPY>(t, s),
+                },
+                _ => match t.wide_codes() {
+                    Some(codes) if WRITE => $symbol_loop::<_, WRITE, false>(codes, s),
+                    _ => $symbol_loop::<_, WRITE, false>(t.codes(), s),
+                },
+            }
+        };
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2"), feature = "std"))]
+    if use_bmi2() {
+        // SAFETY: the CPU supports BMI2 and SSE4.1.
+        return unsafe { run_loop!(symbol_loop_bmi2, step_loop_bmi2) };
+    }
+    run_loop!(symbol_loop_default, step_loop_default)
 }
 
 /// Decodes a stream that is a single stored block, as a small one that doesn't
@@ -527,30 +476,153 @@ pub(super) fn stored_stream<const WRITE: bool>(
     Some(Status::Done(5 + data.len(), data.len()))
 }
 
-/// The decoder behind [`run`], given the compiled fastloops to call.
+/// Refills near the end of the input, byte by byte and with zeros after it.
+/// Stops at more than `WORDBYTES` of those.
 #[inline(always)]
-fn decompress<const RESUMABLE: bool, const WRITE: bool>(
+fn refill_at_end(input: &[u8], mut c: Cursor) -> Cursor {
+    while c.bits.avail() < CONSUMABLE_NBITS && c.overread <= WORDBYTES {
+        if let Some(&b) = input.get(c.in_pos) {
+            c.bits.buf |= (b as BitBuf) << c.bits.avail();
+            c.in_pos += 1;
+        } else {
+            c.overread += 1;
+        }
+        c.bits.left = c.bits.left.wrapping_add(8);
+    }
+    c
+}
+
+/// Decodes the `num_lens` litlen and offset codeword lengths of a dynamic block
+/// at `c`, with the precode table. Returns how many there are of each length, or
+/// `None` if they are bad.
+#[inline(always)]
+fn read_lens(
+    tables: &mut Dynamic,
+    input: &[u8],
+    c: &mut Cursor,
+    num_lens: usize,
+) -> Option<LenCounts> {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2"), feature = "std"))]
+    if use_bmi2() {
+        #[target_feature(enable = "bmi2")]
+        fn read_lens_bmi2(
+            tables: &mut Dynamic,
+            input: &[u8],
+            c: &mut Cursor,
+            num_lens: usize,
+        ) -> Option<LenCounts> {
+            read_lens_with(tables, input, c, num_lens)
+        }
+        // SAFETY: the CPU supports BMI2.
+        return unsafe { read_lens_bmi2(tables, input, c, num_lens) };
+    }
+    read_lens_with(tables, input, c, num_lens)
+}
+
+#[inline(always)]
+fn read_lens_with(
+    tables: &mut Dynamic,
+    input: &[u8],
+    cursor: &mut Cursor,
+    num_lens: usize,
+) -> Option<LenCounts> {
+    let mut c = *cursor;
+    let mut len_counts: LenCounts = [0; MAX_CODEWORD_LEN + 1];
+    let lens = &mut tables.lens;
+    let mut len = 0;
+    let mut i = 0;
+    // All as runs (mostly of one): which kind of symbol is next is hard to
+    // predict.
+    let valid = 'lens: {
+        while i < num_lens {
+            // As many as one refill is sure to have the bits of.
+            const PER_REFILL: u32 = CONSUMABLE_NBITS / (MAX_PRE_CODEWORD_LEN + 7);
+            const _: () = assert!(PER_REFILL > 0);
+            if !c.refill(input) {
+                break 'lens false;
+            }
+            for _ in 0..PER_REFILL {
+                if i >= num_lens {
+                    break;
+                }
+                // The precode table has no subtables.
+                const _: () = assert!(PRECODE_TABLEBITS == MAX_PRE_CODEWORD_LEN);
+                let entry = tables.precode[c.bits.peek(MAX_PRE_CODEWORD_LEN)];
+                let run = entry_value(entry, c.bits.buf) & 0xFF;
+                c.bits.consume_entry(entry);
+                // Only after the repeat count, as zlib, so that a stream
+                // cut off before it is truncated.
+                if i == 0 && entry & PRECODE_REPEAT != 0 {
+                    break 'lens false;
+                }
+                len = select_unpredictable(
+                    entry & PRECODE_REPEAT != 0,
+                    len,
+                    (entry >> 24) as u8 & 15,
+                );
+                // `lens` has room for the worst-case overrun.
+                lens[i..i + 16].fill(len);
+                if run > 16 {
+                    lens[i + 16..i + MAX_RUN].fill(len);
+                }
+                len_counts[len as usize & 15] += run as u32;
+                i += run;
+            }
+        }
+        // Unnecessary, but checked for consistency with zlib.
+        i == num_lens
+    };
+    *cursor = c;
+    valid.then_some(len_counts)
+}
+
+/// Decompresses one DEFLATE stream from `input` into `output`.
+///
+/// Without `WRITE`, nothing is written and `output` must be empty: it only
+/// finds where the stream ends and how long its output is, up to `out_len`.
+/// With `WRITE`, `out_len` is ignored.
+///
+/// A full output returns [`Status::Full`] with the output filled completely
+/// (a match that doesn't fit is split). Input that ends early is
+/// [`Truncated`](Error::Truncated).
+///
+/// Where it stops then goes to `resume`. To carry on from there with the same
+/// tables, which must not have been used since, `carry_on` is the output
+/// position: `output` must hold the output written so far (at least its last
+/// 32 KiB) before that, and `input` must continue the stream at the resume
+/// point's input position.
+///
+/// With `more_input`, `input` may be followed by more of the stream, so
+/// instead of reading past its end (as implicit zero bytes) the decode stops
+/// at the last symbol or block boundary it could fully decode.
+#[inline(never)]
+pub(super) fn run<const WRITE: bool>(
     t: &mut Tables,
     input: &[u8],
     output: &mut [u8],
     out_len: usize,
-    resume: Option<&Resume>,
+    // Not part of what it returns, as copying it so soon after it was written
+    // would be slow.
+    resume: &mut Resume,
+    carry_on: Option<usize>,
     more_input: bool,
-    fastloop: impl Fn(&Tables, &mut FastState<'_>, Loop) -> FastExit,
 ) -> Result<Status, Error> {
     use Error::*;
 
-    let resume = if RESUMABLE { resume } else { None };
     let out_len = if WRITE { output.len() } else { out_len };
-    let more_input = RESUMABLE && more_input;
-    let mut c = resume.map_or(Cursor::START, |r| r.at);
+    let resuming = carry_on.is_some();
+    let mut c = Cursor {
+        out_pos: carry_on.unwrap_or(0),
+        ..if resuming { resume.at } else { Cursor::START }
+    };
     assert!(c.in_pos <= input.len() && c.out_pos <= out_len);
-    let mut resume_in_block = resume.and_then(|r| r.in_block);
-    let mut resume_stored = resume.map_or(0, |r| r.stored_left);
+    let mut resume_in_block = if resuming { resume.in_block } else { None };
+    let mut resume_stored = if resuming { resume.stored_left } else { 0 };
 
     // Finish a match the output cut off last time.
-    if let Some(r) = resume.filter(|r| r.match_left > 0) {
-        let (left, offset) = (usize::from(r.match_left), usize::from(r.match_offset));
+    if resuming && resume.match_left > 0 {
+        let left = usize::from(resume.match_left);
+        let offset = usize::from(resume.match_offset);
         if offset > c.out_pos {
             return Err(BadData);
         }
@@ -560,32 +632,10 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
         }
         c.out_pos += n;
         if n < left {
-            return Ok(Status::Full(Resume {
-                at: c,
-                match_left: (left - n) as u16,
-                ..r.clone()
-            }));
+            resume.at = c;
+            resume.match_left = (left - n) as u16;
+            return Ok(Status::Full);
         }
-    }
-
-    // Returns a resume point at the cursor `$at`, at the start of the
-    // current symbol (or, with `in_block` None, the current block).
-    macro_rules! pause {
-        ($at:expr, $in_block:expr, $need_input:expr) => {
-            return Ok(Status::Full(Resume::new($at, $in_block, $need_input)))
-        };
-    }
-
-    // Pauses at `$at` when the output is full. Nothing of that symbol or
-    // block may have been written yet. If bits came from past the end of the
-    // input, it is truncated instead.
-    macro_rules! full {
-        ($at:expr, $in_block:expr) => {{
-            if c.consumed_overread() {
-                truncated!();
-            }
-            pause!($at, $in_block, false)
-        }};
     }
 
     // The last symbol or block start, for pausing when more input is
@@ -593,56 +643,58 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
     // which may stand in for input yet to come.
     let mut last = (c, resume_in_block);
 
-    // Out of input: with more to come, pause at the last snapshot.
-    macro_rules! truncated {
-        () => {{
-            if more_input {
-                pause!(last.0, last.1, true);
-            }
-            return Err(Truncated);
-        }};
-    }
+    let paused = 'blocks: loop {
+        // Returns with a resume point at the cursor `$at`, at the start of the
+        // current symbol (or, with `in_block` None, the current block).
+        macro_rules! pause {
+            ($at:expr, $in_block:expr, $need_input:expr) => {
+                break 'blocks Some(($at, $in_block, $need_input))
+            };
+        }
 
-    // An error that consumed bits from past the end of `input` may be down
-    // to the implicit zero bytes, so it counts as truncation, as zlib only
-    // decides once it has the bits. With more input to come, a real error
-    // comes back after resuming.
-    macro_rules! bad {
-        () => {{
-            if c.consumed_overread() {
-                truncated!();
-            }
-            return Err(BadData);
-        }};
-    }
-
-    // Refills to at least CONSUMABLE_NBITS consumable bits, reading zeroes
-    // past the end of the input.
-    macro_rules! refill_bits {
-        () => {
-            if let Some(word) = input.get(c.in_pos..c.in_pos + WORDBYTES) {
-                let held = c
-                    .bits
-                    .refill(BitBuf::from_le_bytes(word.try_into().unwrap()));
-                c.in_pos += WORDBYTES - 1 - held;
-            } else {
-                while c.bits.avail() < CONSUMABLE_NBITS {
-                    if let Some(&b) = input.get(c.in_pos) {
-                        c.bits.buf |= (b as BitBuf) << c.bits.avail();
-                        c.in_pos += 1;
-                    } else {
-                        c.overread += 1;
-                        if c.overread > WORDBYTES {
-                            bad!();
-                        }
-                    }
-                    c.bits.left = c.bits.left.wrapping_add(8);
+        // Pauses at `$at` when the output is full. Nothing of that symbol or
+        // block may have been written yet. If bits came from past the end of the
+        // input, it is truncated instead.
+        macro_rules! full {
+            ($at:expr, $in_block:expr) => {{
+                if c.consumed_overread() {
+                    truncated!();
                 }
-            }
-        };
-    }
+                pause!($at, $in_block, false)
+            }};
+        }
 
-    loop {
+        // Out of input: with more to come, pause at the last snapshot.
+        macro_rules! truncated {
+            () => {{
+                if more_input {
+                    pause!(last.0, last.1, true);
+                }
+                return Err(Truncated);
+            }};
+        }
+
+        // An error that consumed bits from past the end of `input` may be down
+        // to the implicit zero bytes, so it counts as truncation, as zlib only
+        // decides once it has the bits. With more input to come, a real error
+        // comes back after resuming.
+        macro_rules! bad {
+            () => {{
+                if c.consumed_overread() {
+                    truncated!();
+                }
+                return Err(BadData);
+            }};
+        }
+
+        macro_rules! refill_bits {
+            () => {
+                if !c.refill(input) {
+                    bad!();
+                }
+            };
+        }
+
         // Start of a block. With more input to come, the previous block may
         // have ended in bits that aren't there yet.
         if more_input && c.consumed_overread() {
@@ -703,57 +755,15 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
                     bad!();
                 }
 
-                // Decode the litlen and offset codeword lengths, all as runs
-                // (mostly of one): which kind of symbol is next is hard to
-                // predict.
                 let num_lens = num_litlen_syms + num_offset_syms;
-                let mut len_counts: LenCounts = [0; MAX_CODEWORD_LEN + 1];
-                let lens = &mut tables.lens;
-                let mut len = 0;
-                let mut i = 0;
-                while i < num_lens {
-                    // As many as one refill is sure to have the bits of.
-                    const PER_REFILL: u32 = CONSUMABLE_NBITS / (MAX_PRE_CODEWORD_LEN + 7);
-                    const _: () = assert!(PER_REFILL > 0);
-                    refill_bits!();
-                    for _ in 0..PER_REFILL {
-                        if i >= num_lens {
-                            break;
-                        }
-                        // The precode table has no subtables.
-                        const _: () = assert!(PRECODE_TABLEBITS == MAX_PRE_CODEWORD_LEN);
-                        let entry = tables.precode[c.bits.peek(MAX_PRE_CODEWORD_LEN)];
-                        let run = entry_value(entry, c.bits.buf) & 0xFF;
-                        c.bits.consume_entry(entry);
-                        // Only after the repeat count, as zlib, so that a stream
-                        // cut off before it is truncated.
-                        if i == 0 && entry & PRECODE_REPEAT != 0 {
-                            bad!();
-                        }
-                        len = select_unpredictable(
-                            entry & PRECODE_REPEAT != 0,
-                            len,
-                            (entry >> 24) as u8 & 15,
-                        );
-                        // `lens` has room for the worst-case overrun.
-                        lens[i..i + 16].fill(len);
-                        if run > 16 {
-                            lens[i + 16..i + MAX_RUN].fill(len);
-                        }
-                        len_counts[len as usize & 15] += run as u32;
-                        i += run;
-                    }
-                }
-
-                // Unnecessary, but checked for consistency with zlib.
-                if i != num_lens {
+                let Some(len_counts) = read_lens(tables, input, &mut c, num_lens) else {
                     bad!();
-                }
+                };
 
                 // A block that can't end. zlib rejects it here; libdeflate
                 // (and the litlen table, whose missing codewords are
                 // invalid) when it runs out of input or output.
-                if lens[256] == 0 {
+                if tables.lens[256] == 0 {
                     bad!();
                 }
 
@@ -797,7 +807,7 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
                         c.out_pos += len;
 
                         if is_final_block {
-                            break;
+                            break None;
                         }
                         continue;
                     }
@@ -832,13 +842,14 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
                     return Err(Truncated);
                 }
                 // Pause inside the block, with `left - n` bytes of it to go.
-                return Ok(Status::Full(Resume {
+                *resume = Resume {
                     stored_left: (left - n) as u16,
                     ..Resume::new(c, Some(is_final_block), c.out_pos < out_len)
-                }));
+                };
+                return Ok(Status::Full);
             }
             if is_final_block {
-                break;
+                break None;
             }
             continue;
         }
@@ -846,10 +857,14 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
         'block_done: {
             let block_start = c.in_pos;
             let mut which = Loop::Symbols;
-            // The main symbol loop's table must be of the full width. A
-            // narrower one (a small code's) is widened only here, so that
-            // small streams, which never get this far, don't pay for it.
-            if !(WRITE && out_len - c.out_pos < FASTLOOP_MAX_BYTES_WRITTEN)
+            // The main symbol loop's table must be of the full width. A narrower
+            // one (a small code's) isn't worth widening for little input, which
+            // is left to the tail variant. So is a small static block, whose
+            // literals that decodes faster.
+            let small = WRITE
+                && input.len() - c.in_pos < SMALL_INPUT
+                && (t.is_static || t.block_input == 0 && !t.litlen_is_full());
+            if !(small || WRITE && out_len - c.out_pos < FASTLOOP_MAX_BYTES_WRITTEN)
                 && input.len() - c.in_pos >= FASTLOOP_IN_WINDOW
             {
                 t.widen_litlen();
@@ -864,23 +879,21 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
             let mut s = FastState::new(input, output, out_len, &c);
             // Near the end of the output, carry on in (or go straight to)
             // the tail variant, which checks that each match fits instead.
-            // So is a small output from the start: two loops cost more. And a
-            // small static block, whose literals that variant decodes faster.
+            // So is a small output from the start: two loops cost more.
             let main_room = if out_len - c.out_pos < SMALL_OUTPUT {
                 SMALL_OUTPUT
             } else {
                 FASTLOOP_MAX_BYTES_WRITTEN
             };
-            let small = t.is_static && input.len() - c.in_pos < SMALL_STATIC_INPUT;
             let near_end =
                 |s: &FastState<'_>| WRITE && (small || s.out_len - s.out_pos < main_room);
             let mut exit = FastExit::Margin;
             if input.len() - c.in_pos >= FASTLOOP_IN_WINDOW {
                 if !near_end(&s) {
-                    exit = fastloop(t, &mut s, which);
+                    exit = fastloop::<WRITE>(t, &mut s, which);
                 }
                 if matches!(exit, FastExit::Margin) && near_end(&s) {
-                    exit = fastloop(t, &mut s, Loop::Tail);
+                    exit = fastloop::<WRITE>(t, &mut s, Loop::Tail);
                 }
                 s.finish(&mut c);
                 // If the output ran out instead, that doesn't tell that the
@@ -924,7 +937,7 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
                     } else {
                         Loop::Symbols
                     };
-                    let padded_exit = fastloop(t, &mut s, which);
+                    let padded_exit = fastloop::<WRITE>(t, &mut s, which);
                     s.finish(&mut at);
                     at.overread += at.in_pos.saturating_sub(input_len);
                     at.in_pos = start + at.in_pos.min(input_len);
@@ -959,9 +972,7 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
                     pause!(last.0, last.1, true);
                 }
                 let symbol_start = c;
-                if RESUMABLE {
-                    last = (c, Some(is_final_block));
-                }
+                last = (c, Some(is_final_block));
                 refill_bits!();
                 let mut entry = litlen(c.bits.buf & litlen_mask);
                 let mut saved_bitbuf = c.bits.buf;
@@ -1028,11 +1039,12 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
                         copy_match_slow(output, c.out_pos, offset, room);
                     }
                     c.out_pos += room;
-                    return Ok(Status::Full(Resume {
+                    *resume = Resume {
                         match_left: (length - room) as u16,
                         match_offset: offset as u16,
                         ..Resume::new(c, Some(is_final_block), false)
-                    }));
+                    };
+                    return Ok(Status::Full);
                 }
                 if WRITE {
                     copy_match_slow(output, c.out_pos, offset, length);
@@ -1043,17 +1055,21 @@ fn decompress<const RESUMABLE: bool, const WRITE: bool>(
 
         // Finished a block.
         if is_final_block {
-            break;
+            // If any implicit zero bytes were consumed (not just refilled)
+            // before the end of the stream, the data is bad (or, with more
+            // input to come, incomplete).
+            if c.consumed_overread() {
+                bad!();
+            }
+            break None;
         }
-    }
+    };
 
-    // That was the last block. If any implicit zero bytes were consumed (not
-    // just refilled) before the end of the stream, the data is bad (or, with
-    // more input to come, incomplete). Otherwise don't count bytes that were
-    // refilled but not consumed.
-    if c.consumed_overread() {
-        bad!();
+    if let Some((at, in_block, need_input)) = paused {
+        *resume = Resume::new(at, in_block, need_input);
+        return Ok(Status::Full);
     }
+    // Don't count bytes that were refilled but not consumed.
     c.align_to_byte();
     Ok(Status::Done(c.in_pos, c.out_pos))
 }
