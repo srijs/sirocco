@@ -104,7 +104,9 @@ struct Kind {
 static LITLEN: Kind = Kind {
     decode_results: &LITLEN_DECODE_RESULTS,
     missing: 286,
-    shrink: true,
+    // For the step loop it can be widened again. The other one alone, on
+    // 32-bit targets, wants a constant width, which spares it a register.
+    shrink: HAS_STEPS,
 };
 static OFFSET: Kind = Kind {
     decode_results: &OFFSET_DECODE_RESULTS,
@@ -550,8 +552,6 @@ impl Entry {
 
 /// The decode tables for a block's two codes, for the loops that read them.
 pub(super) trait CodeTables {
-    /// The litlen main table's bits when it is of the full width.
-    const LITLEN_BITS: u32;
     /// Whether this is the static code, whose literals have codewords of 8 or 9
     /// bits and which has no subtables.
     const STATIC: bool = false;
@@ -572,7 +572,6 @@ pub(super) trait CodeTables {
 pub(super) type WideCodes = Steps;
 
 impl CodeTables for WideCodes {
-    const LITLEN_BITS: u32 = WIDE_TABLEBITS;
     #[inline(always)]
     fn litlen(&self, index: usize) -> u32 {
         self[index].get()
@@ -588,7 +587,6 @@ impl CodeTables for WideCodes {
 }
 
 impl CodeTables for Codes {
-    const LITLEN_BITS: u32 = LITLEN_TABLEBITS;
     #[inline(always)]
     fn litlen(&self, index: usize) -> u32 {
         self.litlen[index].get()
@@ -601,7 +599,12 @@ impl CodeTables for Codes {
     /// compiler drop the bounds check on each lookup.
     #[inline(always)]
     fn litlen_mask(&self) -> usize {
-        ((1 << self.litlen_bits) - 1) & ((1 << LITLEN_TABLEBITS) - 1)
+        let widest = (1 << LITLEN_TABLEBITS) - 1;
+        if LITLEN.shrink {
+            ((1 << self.litlen_bits) - 1) & widest
+        } else {
+            widest
+        }
     }
 }
 
@@ -609,7 +612,6 @@ impl CodeTables for Codes {
 pub(super) struct StaticCodes;
 
 impl CodeTables for StaticCodes {
-    const LITLEN_BITS: u32 = LITLEN_TABLEBITS;
     const STATIC: bool = true;
     #[inline(always)]
     fn litlen(&self, index: usize) -> u32 {
@@ -681,8 +683,8 @@ pub(super) struct Tables {
 }
 
 impl Codes {
-    /// Widens the litlen main table to `LITLEN_TABLEBITS` bits, as the main
-    /// fastloop needs, by doubling. Only shrunk tables (of complete codes,
+    /// Widens the litlen main table to `LITLEN_TABLEBITS` bits, as the step
+    /// loop needs, by doubling. Only shrunk tables (of complete codes,
     /// see `build_decode_table`) are narrower, and they have no subtables to
     /// overwrite.
     #[inline(always)]
@@ -810,12 +812,6 @@ impl Tables {
         }
     }
 
-    /// Whether the litlen main table is of the full width.
-    #[inline(always)]
-    pub(super) fn litlen_is_full(&self) -> bool {
-        self.wide_codes().is_some() || self.codes().litlen_bits == LITLEN_TABLEBITS
-    }
-
     /// The current block's codes, if they aren't [wide](Self::wide_codes).
     #[inline(always)]
     pub(super) fn codes(&self) -> &Codes {
@@ -832,15 +828,6 @@ impl Tables {
         match (&self.dynamic, &self.step_table) {
             (Some(dynamic), Some(table)) => Some((&dynamic.codes, table)),
             _ => None,
-        }
-    }
-
-    /// Widens the current block's litlen main table for the main fastloop. The
-    /// static one is wide already.
-    #[inline(always)]
-    pub(super) fn widen_litlen(&mut self) {
-        if let (false, false, Some(dynamic)) = (self.is_static, self.wide, &mut self.dynamic) {
-            dynamic.codes.widen_litlen();
         }
     }
 
@@ -877,6 +864,7 @@ impl Tables {
                 self.wide = false;
                 dynamic.build_narrow();
             }
+            dynamic.codes.widen_litlen();
             let (litlen_lens, offset_lens) = dynamic.split_lens();
             // The litlen table is the last that `build_dynamic` builds, so
             // `sorted_syms` is still its.
@@ -886,7 +874,7 @@ impl Tables {
                 offset_lens,
             );
         }
-        self.step_table.as_ref().is_some_and(|table| table.useful)
+        true
     }
 
     /// Builds the step table for the static codes, which go to `dynamic` for
@@ -919,8 +907,8 @@ impl Tables {
     /// Builds the litlen and offset tables from the first `num_litlen_syms`
     /// and the next `num_offset_syms` of `lens`, which `len_counts` counts.
     /// Returns whether they make valid codes. `expected` is about how many
-    /// bytes of input the block may have, and `may_widen` whether its codes may
-    /// be [wide](Self::wide_codes), if that is too few for the step table.
+    /// bytes of input the block may have. If that is too few for the step
+    /// table, the codes may be [wide](Self::wide_codes).
     #[inline(always)]
     pub(super) fn build_dynamic(
         &mut self,
@@ -928,7 +916,6 @@ impl Tables {
         num_offset_syms: usize,
         mut len_counts: LenCounts,
         expected: usize,
-        may_widen: bool,
     ) -> bool {
         self.is_static = false;
         self.static_steps = false;
@@ -980,8 +967,7 @@ impl Tables {
         let long = len_counts[LITLEN_TABLEBITS as usize + 1..]
             .iter()
             .any(|&n| n != 0);
-        let wide =
-            HAS_STEPS && may_widen && long && !self.worth.pays_off(litlen_lens, expected, 0, false);
+        let wide = HAS_STEPS && long && !self.worth.pays_off(litlen_lens, expected, 0, false);
         self.wide = wide;
         let (table, table_bits): (&mut [Entry], _) = if wide {
             let steps = &mut cleared(&mut self.step_table, StepTable::new).steps;
@@ -1098,10 +1084,9 @@ mod tests {
             NUM_LITLEN_SYMS,
             NUM_OFFSET_SYMS,
             count_lens(&STATIC_LENS),
-            0,
-            false
+            0
         ));
-        t.widen_litlen();
+        t.dynamic().codes.widen_litlen();
         assert_eq!(t.codes().litlen, STATIC_CODES.litlen);
         assert_eq!(t.codes().offset, STATIC_CODES.offset);
     }

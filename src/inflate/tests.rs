@@ -756,7 +756,7 @@ fn fixed_block_stream(len_sym: usize, offset_sym: u32, tail: usize) -> Vec<u8> {
 #[test]
 fn reserved_fixed_symbols_are_rejected() {
     // Long tails get to the symbols in the fastloop, short ones (or a short
-    // output buffer) in the tail fastloop or the generic loop, also with no
+    // output buffer) in the symbol loop or the generic loop, also with no
     // room left for the match.
     for tail in [0, 600] {
         for (len_sym, offset_sym) in [(286, 0), (287, 0), (257, 30), (257, 31)] {
@@ -1160,6 +1160,35 @@ fn decompress_from_guess(
     Ok(out.split_off(6))
 }
 
+/// A match from before the start of the output is bad data only once all of
+/// it is there. Until then, the stream is truncated.
+#[test]
+fn bad_offset_at_the_end_of_the_input() {
+    // Lengths 5 and 100: symbols 259 and 279, the latter with 4 extra bits.
+    for (length_code, extra_bits) in [(3, 0), (23, 4)] {
+        let mut w = BitWriter::default();
+        w.put(0b011, 3); // final, static codes
+        for i in 0..200 {
+            w.put_code(0x30 + i % 100, 8);
+        }
+        w.put_code(length_code, 7);
+        w.put(0, extra_bits);
+        w.put_code(28, 5); // offset 16385 on, with 13 extra bits
+        w.put(0, 13);
+        let bits = 3 + 200 * 8 + 7 + extra_bits as usize + 5 + 13;
+        let c = w.finish();
+        for len in 0..=c.len() {
+            let want = if 8 * len < bits {
+                Error::Truncated
+            } else {
+                Error::BadData
+            };
+            let r = one_shot(Format::Deflate, &c[..len], 1000);
+            assert_eq!(r.unwrap_err(), want, "{len} of {bits} bits");
+        }
+    }
+}
+
 /// Checks corrupt input fails alike in one go and through a growing buffer.
 fn assert_resumed_errors_match(format: Format, c: &[u8], max_len: usize) {
     // A flipped bit can make the output longer than `max_len`.
@@ -1470,7 +1499,7 @@ fn log_lines(n: usize) -> Vec<u8> {
 
 /// Literal-heavy streams decode the same in one call, in pieces, and into
 /// buffers that end anywhere near a few points, where runs of literals meet
-/// the end of the output in the tail loop.
+/// the end of the output in the symbol loop.
 #[test]
 fn literal_runs_decode_in_every_way() {
     let data = log_lines(3000);

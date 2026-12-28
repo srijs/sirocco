@@ -14,7 +14,7 @@
 
 use super::tables::*;
 use super::Error;
-use copy::{copy_match, copy_match_fast, copy_match_slow, copy_match_tail};
+use copy::{copy_match, copy_match_inside, copy_match_slow};
 use core::hint::select_unpredictable;
 use step_table::{HAS_STEPS, LONGEST_COPY, LONG_COPY, SHORT_COPY};
 #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2"), feature = "std"))]
@@ -295,17 +295,6 @@ pub(super) enum Status {
     Full,
 }
 
-/// Which fastloop to run.
-#[derive(Clone, Copy)]
-enum Loop {
-    /// [`symbol_loop`], the main variant.
-    Symbols,
-    /// [`symbol_loop`], the `TAIL` variant.
-    Tail,
-    /// [`step_loop`].
-    Steps,
-}
-
 /// Why a fastloop returned.
 enum FastExit {
     /// The input or output is too near its end to continue safely.
@@ -357,11 +346,6 @@ const PAST_INPUT: usize = WORDBYTES - 2;
 /// How far past the end of the input an iteration can start and most often still
 /// not consume more than there is.
 const LIKELY_HELD_BYTES: usize = PAST_INPUT / 2;
-
-/// Output that is left to the `TAIL` fastloop alone.
-const SMALL_OUTPUT: usize = 1000;
-/// Likewise, input of a static block or one with a small code.
-const SMALL_INPUT: usize = 256;
 
 /// The decoder state that [`symbol_loop`] runs on: a position in an input and
 /// an output buffer.
@@ -422,30 +406,33 @@ fn use_bmi2() -> bool {
         && std::is_x86_feature_detected!("sse4.1")
 }
 
-/// Runs the fastloop `which`, compiled for this CPU.
+/// Runs the step loop, if `steps`, and then the symbol loop for all that isn't
+/// for that, such as the end of the output. Both are compiled for this CPU.
 #[inline(never)]
-fn fastloop<const WRITE: bool>(t: &Tables, s: &mut FastState<'_>, which: Loop) -> FastExit {
+fn fastloop<const WRITE: bool>(t: &Tables, s: &mut FastState<'_>, steps: bool) -> FastExit {
     macro_rules! run_loop {
-        ($symbol_loop:ident, $step_loop:ident) => {
-            match which {
-                Loop::Tail => match t.wide_codes() {
-                    _ if WRITE && HAS_STEPS && t.is_static => {
-                        $symbol_loop::<_, WRITE, true>(&StaticCodes, s)
-                    }
-                    Some(codes) if WRITE => $symbol_loop::<_, WRITE, true>(codes, s),
-                    _ => $symbol_loop::<_, WRITE, true>(t.codes(), s),
-                },
-                Loop::Steps if HAS_STEPS => match t.step_table.as_ref().map(|table| table.copy) {
+        ($symbol_loop:ident, $step_loop:ident) => {{
+            if HAS_STEPS && steps {
+                let exit = match t.step_table.as_ref().map(|table| table.copy) {
                     Some(LONG_COPY) if WRITE => $step_loop::<WRITE, LONG_COPY>(t, s),
                     Some(LONGEST_COPY) if WRITE => $step_loop::<WRITE, LONGEST_COPY>(t, s),
                     _ => $step_loop::<WRITE, SHORT_COPY>(t, s),
-                },
-                _ => match t.wide_codes() {
-                    Some(codes) if WRITE => $symbol_loop::<_, WRITE, false>(codes, s),
-                    _ => $symbol_loop::<_, WRITE, false>(t.codes(), s),
-                },
+                };
+                let input_left = s.input.len() - s.in_pos;
+                if !matches!(exit, FastExit::Margin) || input_left < FASTLOOP_IN_WINDOW {
+                    return exit;
+                }
             }
-        };
+            // In longer static blocks, looking up two literals at once is slower.
+            let small_static = t.is_static && s.input.len() - s.in_pos < 256;
+            match t.wide_codes() {
+                _ if WRITE && HAS_STEPS && small_static => {
+                    $symbol_loop::<_, WRITE>(&StaticCodes, s)
+                }
+                Some(codes) => $symbol_loop::<_, WRITE>(codes, s),
+                None => $symbol_loop::<_, WRITE>(t.codes(), s),
+            }
+        }};
     }
     #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2"), feature = "std"))]
     if use_bmi2() {
@@ -773,13 +760,7 @@ pub(super) fn run<const WRITE: bool>(
                 let (input_left, cut_off) = steps_input(input, out_len, &c, more_input);
                 // If the input is cut off, the block may go on.
                 let expected = input_left << (2 * u32::from(cut_off));
-                if !t.build_dynamic(
-                    num_litlen_syms,
-                    num_offset_syms,
-                    len_counts,
-                    expected,
-                    WRITE,
-                ) {
+                if !t.build_dynamic(num_litlen_syms, num_offset_syms, len_counts, expected) {
                     bad!();
                 }
             } else if block_type == DEFLATE_BLOCKTYPE_UNCOMPRESSED {
@@ -859,45 +840,14 @@ pub(super) fn run<const WRITE: bool>(
 
         'block_done: {
             let block_start = c.in_pos;
-            let mut which = Loop::Symbols;
-            // The main symbol loop's table must be of the full width. A narrower
-            // one (a small code's) isn't worth widening for little input, which
-            // is left to the tail variant. So is a small static block, whose
-            // literals that decodes faster.
-            let small = WRITE
-                && input.len() - c.in_pos < SMALL_INPUT
-                && (t.is_static || t.block_input == 0 && !t.litlen_is_full());
-            if !(small || WRITE && out_len - c.out_pos < FASTLOOP_MAX_BYTES_WRITTEN)
-                && input.len() - c.in_pos >= FASTLOOP_IN_WINDOW
-            {
-                t.widen_litlen();
-                let (input_left, cut_off) = steps_input(input, out_len, &c, more_input);
-                if t.use_steps(input_left, cut_off) {
-                    which = Loop::Steps;
-                }
-            }
-            // The fastloop, while the input and output are far from their
-            // ends. Every variant of this function calls the same compiled
-            // copy of it.
-            let mut s = FastState::new(input, output, out_len, &c);
-            // Near the end of the output, carry on in (or go straight to)
-            // the tail variant, which checks that each match fits instead.
-            // So is a small output from the start: two loops cost more.
-            let main_room = if out_len - c.out_pos < SMALL_OUTPUT {
-                SMALL_OUTPUT
-            } else {
-                FASTLOOP_MAX_BYTES_WRITTEN
-            };
-            let near_end =
-                |s: &FastState<'_>| WRITE && (small || s.out_len - s.out_pos < main_room);
-            let mut exit = FastExit::Margin;
+            let (mut exit, mut steps) = (FastExit::Margin, false);
+            // The fastloops, while the input is far from its end. Every variant
+            // of this function calls the same compiled copies of them.
             if input.len() - c.in_pos >= FASTLOOP_IN_WINDOW {
-                if !near_end(&s) {
-                    exit = fastloop::<WRITE>(t, &mut s, which);
-                }
-                if matches!(exit, FastExit::Margin) && near_end(&s) {
-                    exit = fastloop::<WRITE>(t, &mut s, Loop::Tail);
-                }
+                let (input_left, cut_off) = steps_input(input, out_len, &c, more_input);
+                steps = t.use_steps(input_left, cut_off);
+                let mut s = FastState::new(input, output, out_len, &c);
+                exit = fastloop::<WRITE>(t, &mut s, steps);
                 s.finish(&mut c);
                 // If the output ran out instead, that doesn't tell that the
                 // block goes on after the input there is.
@@ -922,7 +872,7 @@ pub(super) fn run<const WRITE: bool>(
                 const WINDOW: usize = FASTLOOP_IN_WINDOW;
                 let ends = if more_input {
                     // Up to where an iteration seldom needs more than there is,
-                    // or else to where it never does. A stream that ends in this
+                    // or else to where it hardly ever does. A stream that ends in this
                     // input mostly ends before that, as a trailer follows it.
                     [WINDOW + LIKELY_HELD_BYTES, WINDOW - FASTLOOP_UNHELD_BYTES]
                 } else {
@@ -935,19 +885,15 @@ pub(super) fn run<const WRITE: bool>(
                         ..c
                     };
                     let mut s = FastState::new(&padded[..end], output, out_len, &at);
-                    let which = if near_end(&s) || !t.litlen_is_full() {
-                        Loop::Tail
-                    } else {
-                        Loop::Symbols
-                    };
-                    let padded_exit = fastloop::<WRITE>(t, &mut s, which);
+                    let padded_exit = fastloop::<WRITE>(t, &mut s, steps);
                     s.finish(&mut at);
                     at.overread += at.in_pos.saturating_sub(input_len);
                     at.in_pos = start + at.in_pos.min(input_len);
                     // If that used up bits that aren't there, `c` stays where it
                     // was, to do this over another way, at last in the generic
-                    // loop, to find out exactly where the input ends.
-                    if !at.consumed_overread() {
+                    // loop, to find out exactly where the input ends. So it does
+                    // for bad data, as the step loop doesn't tell what it used.
+                    if !at.consumed_overread() && !matches!(padded_exit, FastExit::BadData) {
                         (c, exit) = (at, padded_exit);
                         break;
                     }

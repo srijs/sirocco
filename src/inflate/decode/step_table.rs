@@ -167,10 +167,7 @@ impl Worth {
         seen: usize,
         cut_off: bool,
     ) -> bool {
-        if cfg!(test) {
-            // Mostly, so that tests cover all there is.
-            return input >= 64 && !input.is_multiple_of(3);
-        }
+        let size = input;
         let input = if seen == 0 {
             // The block may go on, which in a long piece is likely.
             input << u32::from(cut_off && input >= 7 << 9)
@@ -179,7 +176,7 @@ impl Worth {
             // after this one too, the more so the longer it is already. But
             // tiny pieces say little.
             let input = input + seen / 5;
-            if input < 1 << 10 {
+            if !cfg!(test) && input < 1 << 10 {
                 return false;
             }
             3 * input
@@ -187,10 +184,19 @@ impl Worth {
         let (input, cost) = (input as u64, u64::from(self.cost));
         if self.saves == 0 {
             // Little input isn't worth it even if lengths have all codespace.
-            if input * u64::from(SHARE_ALL + SHARE_ALL / 5) < cost {
+            if !cfg!(test) && input * u64::from(SHARE_ALL + SHARE_ALL / 5) < cost {
                 return false;
             }
-            self.saves = share(litlen_lens, 257..286) + SHARE_ALL / 5;
+            let lengths = share(litlen_lens, 257..286);
+            // With hardly any matches, the other loop is faster.
+            if lengths < SHARE_ALL / FEW_LENGTHS {
+                return false;
+            }
+            self.saves = lengths + SHARE_ALL / 5;
+        }
+        if cfg!(test) {
+            // Mostly, so that tests cover all there is.
+            return size >= 64 && !size.is_multiple_of(3);
         }
         input * u64::from(self.saves) >= cost
     }
@@ -214,8 +220,6 @@ pub(in crate::inflate) struct StepTable {
     pub(super) copy: usize,
     /// Whether it is up to date for the current block.
     pub(in crate::inflate) ready: bool,
-    /// Whether it was built, as it speeds up the current block.
-    pub(in crate::inflate) useful: bool,
 }
 
 impl StepTable {
@@ -225,7 +229,6 @@ impl StepTable {
             steps: [Entry::new(0); SIZE],
             copy: SHORT_COPY,
             ready: false,
-            useful: false,
         }
     }
 
@@ -273,14 +276,7 @@ impl StepTable {
         litlen_lens: &[u8],
         offset_lens: &[u8],
     ) {
-        // Matches of over 66 bytes (symbols 277 up) are never steps. Where
-        // they are most of what there is, the other loop is faster.
         self.ready = true;
-        self.useful = share(litlen_lens, 277..286) < SHARE_ALL / 4
-            && share(litlen_lens, 257..286) >= SHARE_ALL / FEW_LENGTHS;
-        if !self.useful {
-            return;
-        }
         // A bigger copy pays if the lengths that only it can do come up once
         // in 32 or more: 35 to 66 for the biggest, 17 to 34 for the next. The
         // static code has codewords too long for a step of any of those.
@@ -552,20 +548,16 @@ mod tests {
             lens.truncate(num_litlen_syms);
             lens.extend(random_lens(&mut rng, 30, m));
             t.dynamic().lens[..lens.len()].copy_from_slice(&lens);
-            assert!(t.build_dynamic(num_litlen_syms, 30, count_lens(&lens), 0, rng() % 2 == 0));
+            let expected = 100 * (rng() % 2);
+            assert!(t.build_dynamic(num_litlen_syms, 30, count_lens(&lens), expected));
             if round % 100 == 1 {
                 // The static codes, after others.
                 t.start_static();
             }
-            t.widen_litlen();
-            assert_eq!(
-                t.use_steps(1 << 20, false),
-                t.step_table.as_ref().unwrap().useful
-            );
-            let c = t.step_table.as_ref().unwrap();
-            if !c.useful {
+            if !t.use_steps(1 << 20, false) {
                 continue;
             }
+            let c = t.step_table.as_ref().unwrap();
             let longest = c.copy;
             long += usize::from(longest > SHORT_COPY);
             // A symbol's entry in the other tables, and the bits before it

@@ -106,28 +106,10 @@ const REPEAT: [u128; 8] = {
 /// bytes: `16 / p * p`, without a division.
 const PATTERN_STEP: [u8; 8] = [16, 16, 15, 16, 15, 12, 14, 16];
 
-/// [`copy_match`] with the usual matches inlined: short and from further back
-/// than a word. It copies 5 words before it looks at the length.
+/// Copies the `length`-byte match at `offset` back to `output[dst..]`. It may
+/// write past the match, however near the end of `output` that is.
 #[inline(always)]
-pub(super) fn copy_match_fast(output: &mut [u8], dst: usize, offset: usize, length: usize) {
-    const SPAN: usize = 5 * WORDBYTES;
-    if offset >= WORDBYTES {
-        let w = &mut output[dst - offset..dst + MATCH_SPAN];
-        for k in 0..5 {
-            let x = *w[k * WORDBYTES..].first_chunk::<WORDBYTES>().unwrap();
-            *w[offset..][k * WORDBYTES..].first_chunk_mut().unwrap() = x;
-        }
-        if length <= SPAN {
-            return;
-        }
-    }
-    copy_match(output, dst, offset, length);
-}
-
-/// Copies the `length`-byte match at `offset` back to `output[dst..]`, near
-/// the end of `output`. It may write past the match, but not past the end.
-#[inline(always)]
-pub(super) fn copy_match_tail(output: &mut [u8], dst: usize, offset: usize, length: usize) {
+pub(super) fn copy_match_inside(output: &mut [u8], dst: usize, offset: usize, length: usize) {
     const SPAN: usize = 5 * WORDBYTES;
     // Most matches are short and from further back than a word.
     if length <= SPAN && offset >= WORDBYTES {
@@ -142,8 +124,9 @@ pub(super) fn copy_match_tail(output: &mut [u8], dst: usize, offset: usize, leng
     copy_other_match(output, dst, offset, length);
 }
 
-/// [`copy_match_tail`] for what is long or close, which in a small stream is
-/// rare enough that a call costs less than having this in the loop.
+/// [`copy_match_inside`] for what is long, close, or near the end. In a small
+/// stream that is rare enough that a call costs less than having this in the
+/// loop.
 #[inline(never)]
 fn copy_other_match(output: &mut [u8], dst: usize, offset: usize, length: usize) {
     if output.len() - dst >= MATCH_SPAN {
@@ -218,9 +201,9 @@ mod tests {
     }
 
     #[test]
-    fn copy_match_tail_matches_byte_copy() {
+    fn copy_match_inside_matches_byte_copy() {
         for room in [0, 1, 7, 8, 39, 40, 100] {
-            check_against_byte_copy(copy_match_tail, room, true);
+            check_against_byte_copy(copy_match_inside, room, true);
         }
     }
 

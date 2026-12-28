@@ -225,7 +225,7 @@ Much of sirocco is its own work, though:
   size and resume mid-block, mid-match included, decoding straight into the
   caller's buffer.
 - **Scanning** a stream's end and length without writing its output.
-- **Small inputs.** A fastloop for the tail of the output, decode tables for
+- **Small inputs.** A fastloop that runs to the end of the output, tables for
   fixed-Huffman blocks built at compile time, a fast path for zlib headers,
   and table builds that skip unused symbols eight at a time make sirocco
   much faster than libdeflate on outputs of a few KiB and less.
