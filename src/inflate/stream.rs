@@ -404,7 +404,14 @@ impl<const WRITE: bool> Core<WRITE> {
 
         if self.carry_len == 0 {
             let rest = &input[*ip..];
-            let r = if fresh && end {
+            let stored = if fresh {
+                decode::stored_stream::<WRITE>(rest, buf, out_len)
+            } else {
+                None
+            };
+            let r = if let Some(done) = stored {
+                done
+            } else if fresh && end {
                 // All input is here: the one-shot loop.
                 decode::run::<false, WRITE>(&mut self.tables, rest, buf, out_len, None, false)?
             } else {
