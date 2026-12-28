@@ -550,7 +550,7 @@ fn read_lens_with(
                 }
                 // The precode table has no subtables.
                 const _: () = assert!(PRECODE_TABLEBITS == MAX_PRE_CODEWORD_LEN);
-                let entry = tables.precode[c.bits.peek(MAX_PRE_CODEWORD_LEN)];
+                let entry = tables.precode[c.bits.peek(MAX_PRE_CODEWORD_LEN)].get();
                 let run = entry_value(entry, c.bits.buf) & 0xFF;
                 c.bits.consume_entry(entry);
                 // Only after the repeat count, as zlib, so that a stream

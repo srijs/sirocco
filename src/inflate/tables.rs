@@ -88,6 +88,30 @@ static PRECODE_DECODE_RESULTS: [u32; NUM_PRECODE_SYMS] = {
 
 pub(super) const PRECODE_REPEAT: u32 = 1 << 30;
 
+/// One of the kinds of codes, and how its decode table is built.
+struct Kind {
+    /// What each symbol's entries have, but for the codeword's length.
+    decode_results: &'static [u32],
+    /// The invalid symbol that the codewords an incomplete code lacks decode
+    /// to.
+    missing: usize,
+    /// Whether a complete code whose longest codeword is shorter than the main
+    /// table's bits gets one only that wide, which the caller must then index
+    /// with as many bits.
+    shrink: bool,
+}
+
+static LITLEN: Kind = Kind {
+    decode_results: &LITLEN_DECODE_RESULTS,
+    missing: 286,
+    shrink: true,
+};
+static OFFSET: Kind = Kind {
+    decode_results: &OFFSET_DECODE_RESULTS,
+    missing: 30,
+    shrink: false,
+};
+
 /// Litlen entries:
 ///
 /// ```text
@@ -211,33 +235,25 @@ const fn make_decode_table_entry(decode_results: &[u32], sym: usize, len: u32) -
 /// indexed by bit-reversed codewords (DEFLATE sends the first bit of a
 /// codeword in the lowest bit).
 ///
-/// Returns the main table's bits, `table_bits` or with `shrink` maybe fewer,
-/// or `None` if `lens` isn't a valid code.
-///
-/// Every value in `lens` must be at most `max_codeword_len`, and `len_counts`
-/// must count them (but for the zeros). `missing` is
-/// the invalid symbol that the codewords an incomplete code lacks decode to,
-/// or `None` if the code must be complete.
-///
-/// With `shrink`, a
-/// complete code whose longest codeword is shorter than `table_bits` gets a
-/// main table only that wide, which the caller must then index with as many
-/// bits.
-// One more argument than clippy likes, but a const generic for `shrink`
-// would compile a copy of this for the litlen table alone.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn build_decode_table<E: Entry>(
-    decode_table: &mut [E],
+/// Returns the main table's bits, `table_bits` or maybe fewer if the kind of code
+/// allows that, or `None` if `lens` isn't a valid code. `len_counts` must count
+/// `lens` (but for the zeros).
+// Once per block and code: keep it out of the decode loop's register allocation.
+#[inline(never)]
+fn build_decode_table(
+    kind: &Kind,
+    decode_table: &mut [Entry],
+    mut table_bits: u32,
     lens: &[u8],
     len_counts: &LenCounts,
-    decode_results: &[u32],
-    mut table_bits: u32,
-    mut max_codeword_len: u32,
     sorted_syms: &mut [u16; MAX_NUM_SYMS],
-    missing: Option<usize>,
-    shrink: bool,
 ) -> Option<u32> {
+    let &Kind {
+        decode_results,
+        missing,
+        shrink,
+    } = kind;
+    let mut max_codeword_len = MAX_CODEWORD_LEN as u32;
     let mut offsets = [0u32; MAX_CODEWORD_LEN + 1];
     // Codes for small inputs leave most symbols unused, in long runs, so skip
     // eight unused symbols at a time.
@@ -285,21 +301,10 @@ fn build_decode_table<E: Entry>(
     }
 
     // Incomplete code. Like zlib, accept the empty code and a code with a
-    // single codeword of length 1, except as the precode, and decode the
+    // single codeword of length 1 (but not as the precode), and decode the
     // codewords they lack to an invalid symbol, which the decode loops reject
     // (libdeflate decodes them as the one symbol, or as symbol 0).
     if codespace_used < (1 << max_codeword_len) {
-        let Some(missing) = missing else {
-            // As zlib, an empty precode decodes every codeword length as 0
-            // from 1 bit, so the block is bad (without end of block) or
-            // truncated, whichever comes first.
-            if codespace_used == 0 {
-                let entry = make_decode_table_entry(decode_results, 0, 1);
-                decode_table[..1 << table_bits].fill(E::new(entry));
-                return Some(table_bits);
-            }
-            return None;
-        };
         let missing = make_decode_table_entry(decode_results, missing, 1);
         let used = if codespace_used == 0 {
             missing
@@ -312,7 +317,7 @@ fn build_decode_table<E: Entry>(
         // Indexed by the bit-reversed codeword, so the first bit is the
         // lowest: the codeword 0 is the used one, 1 the missing one.
         for pair in decode_table[..1 << table_bits].as_chunks_mut::<2>().0 {
-            *pair = [E::new(used), E::new(missing)];
+            *pair = [Entry::new(used), Entry::new(missing)];
         }
         return Some(table_bits);
     }
@@ -336,8 +341,8 @@ fn build_decode_table<E: Entry>(
 /// The last part of [`build_decode_table`], for a complete code whose symbols
 /// are sorted.
 #[inline(always)]
-fn fill_decode_table<E: Entry>(
-    decode_table: &mut [E],
+fn fill_decode_table(
+    decode_table: &mut [Entry],
     sorted_syms: &[u16; MAX_NUM_SYMS],
     len_counts: &LenCounts,
     decode_results: &[u32],
@@ -357,7 +362,7 @@ fn fill_decode_table<E: Entry>(
     let mut len: u32 = 0;
     let mut cur_table_end: u32 = 1;
     while len < table_bits {
-        if codeword != 0 {
+        if number != 0 {
             double(decode_table, cur_table_end as usize);
         }
         len += 1;
@@ -371,20 +376,15 @@ fn fill_decode_table<E: Entry>(
         for &sym in syms {
             let result = decode_results[sym as usize];
             let entry = result + lens[(result >> 31) as usize];
-            decode_table[codeword as usize] = E::new(entry);
+            decode_table[codeword as usize] = Entry::new(entry);
             number += 1;
             let all = cur_table_end - 1;
             codeword ^= all ^ (all >> 1 >> number.trailing_zeros());
         }
-        if number == cur_table_end {
-            // That was the last codeword (all ones).
-            while len < table_bits {
-                double(decode_table, cur_table_end as usize);
-                cur_table_end <<= 1;
-                len += 1;
-            }
-            return Some(table_bits);
-        }
+    }
+    if number == cur_table_end {
+        // That was the last codeword (all ones).
+        return Some(table_bits);
     }
     // The next length that there are codewords of.
     let mut count;
@@ -417,7 +417,7 @@ fn fill_decode_table<E: Entry>(
             }
             cur_table_end = subtable_start + (1 << subtable_bits);
 
-            decode_table[subtable_prefix as usize] = E::new(
+            decode_table[subtable_prefix as usize] = Entry::new(
                 (subtable_start << 16)
                     | HUFFDEC_EXCEPTIONAL
                     | HUFFDEC_SUBTABLE_POINTER
@@ -433,7 +433,7 @@ fn fill_decode_table<E: Entry>(
         let mut i = (subtable_start + (codeword >> table_bits)) as usize;
         let end = cur_table_end as usize;
         loop {
-            decode_table[i] = E::new(entry);
+            decode_table[i] = Entry::new(entry);
             i += stride;
             if i >= end {
                 break;
@@ -452,6 +452,51 @@ fn fill_decode_table<E: Entry>(
             count = len_counts[len as usize];
         }
     }
+}
+
+/// Does what [`build_decode_table`] does, but only for a complete code of at
+/// most 32 symbols and with no codeword longer than `table_bits`. Returns `false`
+/// if it isn't one.
+///
+/// Small streams have a precode and mostly an offset code like that. With the
+/// litlen code in the same loops, they are harder to predict.
+#[inline(never)]
+fn build_small_table(
+    decode_results: &[u32],
+    decode_table: &mut [Entry],
+    table_bits: u32,
+    lens: &[u8],
+) -> bool {
+    const ALL: u32 = 1 << MAX_CODEWORD_LEN;
+    // The symbols that have codewords of each length, as a bit for each.
+    let mut syms = [0u32; MAX_CODEWORD_LEN + 1];
+    let mut codespace_used = 0;
+    for (sym, &len) in lens.iter().enumerate() {
+        let len = usize::from(len) & 15;
+        syms[len] |= 1 << (sym & 31);
+        // Without the unused ones.
+        codespace_used += (ALL >> len) & (ALL - 1);
+    }
+    if codespace_used != ALL {
+        return false;
+    }
+    // As in `build_decode_table`.
+    let (mut number, mut codeword) = (0u32, 0u32);
+    for len in 1..=table_bits {
+        double(decode_table, 1 << (len - 1));
+        number <<= 1;
+        let all = (1 << len) - 1;
+        let mut left = syms[len as usize & 15];
+        while left != 0 {
+            let sym = left.trailing_zeros() as usize;
+            left &= left - 1;
+            let entry = make_decode_table_entry(decode_results, sym, len);
+            decode_table[codeword as usize] = Entry::new(entry);
+            number += 1;
+            codeword ^= all ^ (all >> 1 >> number.trailing_zeros());
+        }
+    }
+    number == 1 << table_bits
 }
 
 /// How many codeword lengths there are of each value.
@@ -486,20 +531,20 @@ fn bsr32(v: u32) -> u32 {
     31 - v.leading_zeros()
 }
 
-/// An entry of a decode table, as it is stored.
-pub(super) trait Entry: Copy {
-    fn new(entry: u32) -> Self;
-    fn get(self) -> u32;
-}
+/// An entry of a decode table. As bytes, since the step loop seldom wants all
+/// of one at once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(align(4))]
+pub(super) struct Entry(pub(super) [u8; 4]);
 
-impl Entry for u32 {
+impl Entry {
     #[inline(always)]
-    fn new(entry: u32) -> Self {
-        entry
+    pub(super) const fn new(entry: u32) -> Self {
+        Entry(entry.to_le_bytes())
     }
     #[inline(always)]
-    fn get(self) -> u32 {
-        self
+    pub(super) const fn get(self) -> u32 {
+        u32::from_le_bytes(self.0)
     }
 }
 
@@ -546,11 +591,11 @@ impl CodeTables for Codes {
     const LITLEN_BITS: u32 = LITLEN_TABLEBITS;
     #[inline(always)]
     fn litlen(&self, index: usize) -> u32 {
-        self.litlen[index]
+        self.litlen[index].get()
     }
     #[inline(always)]
     fn offset(&self, index: usize) -> u32 {
-        self.offset[index]
+        self.offset[index].get()
     }
     /// Its bits never exceed the widest table's, and saying so lets the
     /// compiler drop the bounds check on each lookup.
@@ -568,11 +613,11 @@ impl CodeTables for StaticCodes {
     const STATIC: bool = true;
     #[inline(always)]
     fn litlen(&self, index: usize) -> u32 {
-        STATIC_CODES.litlen[index]
+        STATIC_CODES.litlen[index].get()
     }
     #[inline(always)]
     fn offset(&self, index: usize) -> u32 {
-        STATIC_CODES.offset[index]
+        STATIC_CODES.offset[index].get()
     }
     #[inline(always)]
     fn litlen_mask(&self) -> usize {
@@ -583,8 +628,8 @@ impl CodeTables for StaticCodes {
 /// The decode tables for a block's two codes.
 #[derive(Clone)]
 pub(super) struct Codes {
-    pub(super) litlen: [u32; LITLEN_ENOUGH],
-    pub(super) offset: [u32; OFFSET_ENOUGH],
+    pub(super) litlen: [Entry; LITLEN_ENOUGH],
+    pub(super) offset: [Entry; OFFSET_ENOUGH],
     /// The bits that index the litlen main table: `LITLEN_TABLEBITS`, or
     /// fewer for a code with only shorter codewords until
     /// [`widen_litlen`](Self::widen_litlen).
@@ -596,7 +641,7 @@ pub(super) struct Codes {
 pub(super) struct Dynamic {
     /// The precode codeword lengths in the block's header.
     pub(super) precode_lens: [u8; NUM_PRECODE_SYMS],
-    pub(super) precode: [u32; PRECODE_ENOUGH],
+    pub(super) precode: [Entry; PRECODE_ENOUGH],
     /// The litlen then offset codeword lengths, with room for the precode to
     /// overrun them.
     pub(super) lens: [u8; NUM_LITLEN_SYMS + NUM_OFFSET_SYMS + MAX_LENS_OVERRUN],
@@ -654,11 +699,11 @@ impl Dynamic {
     const fn new() -> Self {
         Dynamic {
             precode_lens: [0; NUM_PRECODE_SYMS],
-            precode: [0; PRECODE_ENOUGH],
+            precode: [Entry::new(0); PRECODE_ENOUGH],
             lens: [0; NUM_LITLEN_SYMS + NUM_OFFSET_SYMS + MAX_LENS_OVERRUN],
             codes: Codes {
-                litlen: [0; LITLEN_ENOUGH],
-                offset: [0; OFFSET_ENOUGH],
+                litlen: [Entry::new(0); LITLEN_ENOUGH],
+                offset: [Entry::new(0); OFFSET_ENOUGH],
                 litlen_bits: LITLEN_TABLEBITS,
             },
             sorted_syms: [0; MAX_NUM_SYMS],
@@ -671,24 +716,42 @@ impl Dynamic {
     /// make a valid code.
     #[inline(always)]
     pub(super) fn build_precode(&mut self) -> bool {
-        build_precode_table(&mut self.precode, &self.precode_lens, &mut self.sorted_syms)
+        const _: () = assert!(PRECODE_TABLEBITS == MAX_PRE_CODEWORD_LEN);
+        if build_small_table(
+            &PRECODE_DECODE_RESULTS,
+            &mut self.precode,
+            PRECODE_TABLEBITS,
+            &self.precode_lens,
+        ) {
+            return true;
+        }
+        // As zlib, an empty precode decodes every codeword length as 0 from 1
+        // bit, so the block is bad (without end of block) or truncated,
+        // whichever comes first.
+        let entry = make_decode_table_entry(&PRECODE_DECODE_RESULTS, 0, 1);
+        self.precode.fill(Entry::new(entry));
+        self.precode_lens == [0; NUM_PRECODE_SYMS]
     }
 
     /// Builds the litlen table of `codes` when the current block has only a
-    /// wide one so far. `sorted_syms` is still that one's.
+    /// wide one so far.
     #[cold]
     #[inline(never)]
     fn build_narrow(&mut self) {
-        let counts = count_lens(self.split_lens().0);
         let Dynamic {
-            codes, sorted_syms, ..
-        } = self;
-        let bits = fill_decode_table(
-            &mut codes.litlen,
+            lens,
+            codes,
             sorted_syms,
-            &counts,
-            &LITLEN_DECODE_RESULTS,
+            ..
+        } = self;
+        let lens = &lens[..self.num_litlen_syms];
+        let bits = build_decode_table(
+            &LITLEN,
+            &mut codes.litlen,
             LITLEN_TABLEBITS,
+            lens,
+            &count_lens(lens),
+            sorted_syms,
         );
         codes.litlen_bits = bits.unwrap_or(LITLEN_TABLEBITS);
     }
@@ -790,7 +853,8 @@ impl Tables {
         }
         if self.is_static {
             if !self.static_steps {
-                if !Worth::STATIC.pays_off(input, self.block_input, cut_off) {
+                let mut worth = Worth::STATIC;
+                if !worth.pays_off(&[], input, self.block_input, cut_off) {
                     return false;
                 }
                 self.build_static_steps();
@@ -801,7 +865,11 @@ impl Tables {
             return false;
         };
         if !self.step_table.as_ref().is_some_and(|table| table.ready) {
-            if !self.worth.pays_off(input, self.block_input, cut_off) {
+            let litlen_lens = dynamic.split_lens().0;
+            if !self
+                .worth
+                .pays_off(litlen_lens, input, self.block_input, cut_off)
+            {
                 return false;
             }
             if self.wide {
@@ -880,122 +948,65 @@ impl Tables {
         let (litlen_lens, offset_lens) =
             lens[..num_litlen_syms + num_offset_syms].split_at(num_litlen_syms);
         let offset_counts = count_lens(offset_lens);
-        if !build_offset_table(&mut codes.offset, offset_lens, &offset_counts, sorted_syms) {
+        let long = offset_counts[OFFSET_TABLEBITS as usize + 1..]
+            .iter()
+            .any(|&n| n != 0);
+        if (long
+            || !build_small_table(
+                &OFFSET_DECODE_RESULTS,
+                &mut codes.offset,
+                OFFSET_TABLEBITS,
+                offset_lens,
+            ))
+            && build_decode_table(
+                &OFFSET,
+                &mut codes.offset,
+                OFFSET_TABLEBITS,
+                offset_lens,
+                &offset_counts,
+                sorted_syms,
+            )
+            .is_none()
+        {
             return false;
         }
         for (all, offset) in len_counts.iter_mut().zip(offset_counts) {
             *all -= offset;
         }
         if HAS_STEPS {
-            self.worth = Worth::new(litlen_lens, len_counts[1..].iter().sum());
+            self.worth = Worth::new(len_counts[1..].iter().sum());
         }
         // Codewords that fit in the narrow table gain nothing from a wide one.
         let long = len_counts[LITLEN_TABLEBITS as usize + 1..]
             .iter()
             .any(|&n| n != 0);
-        if HAS_STEPS && may_widen && long && !self.worth.pays_off(expected, 0, false) {
-            self.wide = true;
+        let wide =
+            HAS_STEPS && may_widen && long && !self.worth.pays_off(litlen_lens, expected, 0, false);
+        self.wide = wide;
+        let (table, table_bits): (&mut [Entry], _) = if wide {
             let steps = &mut cleared(&mut self.step_table, StepTable::new).steps;
-            for (to, &from) in steps[WIDE_LITLEN_ENOUGH..].iter_mut().zip(&codes.offset) {
-                *to = Entry::new(from);
-            }
-            return build_wide_table(steps, litlen_lens, &len_counts, sorted_syms);
-        }
-        let Some(bits) =
-            build_litlen_table(&mut codes.litlen, litlen_lens, &len_counts, sorted_syms)
-        else {
+            let (litlen, offset) = steps.split_at_mut(WIDE_LITLEN_ENOUGH);
+            offset[..OFFSET_ENOUGH].copy_from_slice(&codes.offset);
+            (litlen, WIDE_TABLEBITS)
+        } else {
+            (&mut codes.litlen, LITLEN_TABLEBITS)
+        };
+        let bits = build_decode_table(
+            &LITLEN,
+            table,
+            table_bits,
+            litlen_lens,
+            &len_counts,
+            sorted_syms,
+        );
+        let Some(bits) = bits else {
             return false;
         };
-        codes.litlen_bits = bits;
+        if !wide {
+            codes.litlen_bits = bits;
+        }
         true
     }
-}
-
-// Once per block: keep it out of the decode loop's register allocation.
-#[inline(never)]
-fn build_precode_table(
-    table: &mut [u32; PRECODE_ENOUGH],
-    lens: &[u8; NUM_PRECODE_SYMS],
-    sorted_syms: &mut [u16; MAX_NUM_SYMS],
-) -> bool {
-    build_decode_table(
-        table,
-        lens,
-        &count_lens(lens),
-        &PRECODE_DECODE_RESULTS,
-        PRECODE_TABLEBITS,
-        MAX_PRE_CODEWORD_LEN,
-        sorted_syms,
-        None,
-        false,
-    )
-    .is_some()
-}
-
-/// Builds the litlen table, returning its main table's bits:
-/// `LITLEN_TABLEBITS`, or as many as the longest codeword needs.
-#[inline(never)]
-fn build_litlen_table(
-    table: &mut [u32; LITLEN_ENOUGH],
-    lens: &[u8],
-    len_counts: &LenCounts,
-    sorted_syms: &mut [u16; MAX_NUM_SYMS],
-) -> Option<u32> {
-    build_decode_table(
-        table,
-        lens,
-        len_counts,
-        &LITLEN_DECODE_RESULTS,
-        LITLEN_TABLEBITS,
-        MAX_LITLEN_CODEWORD_LEN,
-        sorted_syms,
-        Some(286),
-        true,
-    )
-}
-
-/// Builds the litlen table of [`WideCodes`], for a code with codewords of more
-/// than `LITLEN_TABLEBITS` bits.
-#[inline(never)]
-fn build_wide_table(
-    table: &mut WideCodes,
-    lens: &[u8],
-    len_counts: &LenCounts,
-    sorted_syms: &mut [u16; MAX_NUM_SYMS],
-) -> bool {
-    build_decode_table(
-        table,
-        lens,
-        len_counts,
-        &LITLEN_DECODE_RESULTS,
-        WIDE_TABLEBITS,
-        MAX_LITLEN_CODEWORD_LEN,
-        sorted_syms,
-        Some(286),
-        true,
-    )
-    .is_some()
-}
-
-#[inline(never)]
-fn build_offset_table(
-    table: &mut [u32; OFFSET_ENOUGH],
-    lens: &[u8],
-    len_counts: &LenCounts,
-    sorted_syms: &mut [u16; MAX_NUM_SYMS],
-) -> bool {
-    build_decode_table(
-        table,
-        lens,
-        len_counts,
-        &OFFSET_DECODE_RESULTS,
-        OFFSET_TABLEBITS,
-        MAX_OFFSET_CODEWORD_LEN,
-        sorted_syms,
-        Some(30),
-        false,
-    )
-    .is_some()
 }
 
 /// The main table of `table_bits` bits for a code with no codeword longer
@@ -1005,8 +1016,8 @@ const fn build_short_code_table<const N: usize>(
     lens: &[u8],
     decode_results: &[u32],
     table_bits: u32,
-) -> [u32; N] {
-    let mut table = [0; N];
+) -> [Entry; N] {
+    let mut table = [Entry::new(0); N];
     let mut len_counts = [0u32; MAX_CODEWORD_LEN + 1];
     let mut i = 0;
     while i < lens.len() {
@@ -1033,7 +1044,7 @@ const fn build_short_code_table<const N: usize>(
             let entry = make_decode_table_entry(decode_results, sym, len);
             let mut j = reversed as usize;
             while j < 1 << table_bits {
-                table[j] = entry;
+                table[j] = Entry::new(entry);
                 j += 1 << len;
             }
         }

@@ -65,8 +65,7 @@ const _: () = assert!(2 * STEP_TABLEBITS - 1 <= MAX_STEP_BITS, "two literals fit
 ///
 /// For two literals, the extra bits are the codeword of the second. For a
 /// length alone they are as for an offset, but of the length.
-#[derive(Clone, Copy)]
-pub(in crate::inflate) struct Step([u8; 4]);
+pub(super) type Step = Entry;
 
 // `&self`, though it would fit in a register: the loop seldom wants all of a
 // step at once, and loads are cheaper here than shifts and masks.
@@ -126,21 +125,10 @@ impl Step {
     }
 }
 
-impl Entry for Step {
-    #[inline(always)]
-    fn new(entry: u32) -> Self {
-        Step(entry.to_ne_bytes())
-    }
-    #[inline(always)]
-    fn get(self) -> u32 {
-        u32::from_ne_bytes(self.0)
-    }
-}
-
 /// What tells whether a block is worth a [`StepTable`].
 #[derive(Clone, Copy)]
 pub(in crate::inflate) struct Worth {
-    /// What a byte of input saves with the table.
+    /// What a byte of input saves with the table, or 0 if that isn't known yet.
     saves: u32,
     /// What building the table takes, in the same unit.
     cost: u32,
@@ -161,9 +149,9 @@ impl Worth {
     /// symbols are in use, of which there are `used`. The numbers are the best
     /// fit to 2,600 blocks of 1 to 32 KB.
     #[inline(always)]
-    pub(in crate::inflate) fn new(litlen_lens: &[u8], used: u32) -> Self {
+    pub(in crate::inflate) fn new(used: u32) -> Self {
         Worth {
-            saves: share(litlen_lens, 257..286) + SHARE_ALL / 5,
+            saves: 0,
             cost: (550 + 3 * used) * SHARE_ALL,
         }
     }
@@ -172,7 +160,13 @@ impl Worth {
     /// `seen` ones before them, takes less time than it saves. `cut_off` is
     /// whether that is all of the input so far, but not the end of it.
     #[inline(always)]
-    pub(in crate::inflate) fn pays_off(self, input: usize, seen: usize, cut_off: bool) -> bool {
+    pub(in crate::inflate) fn pays_off(
+        &mut self,
+        litlen_lens: &[u8],
+        input: usize,
+        seen: usize,
+        cut_off: bool,
+    ) -> bool {
         if cfg!(test) {
             // Mostly, so that tests cover all there is.
             return input >= 64 && !input.is_multiple_of(3);
@@ -190,12 +184,20 @@ impl Worth {
             }
             3 * input
         };
-        input as u64 * u64::from(self.saves) >= u64::from(self.cost)
+        let (input, cost) = (input as u64, u64::from(self.cost));
+        if self.saves == 0 {
+            // Little input isn't worth it even if lengths have all codespace.
+            if input * u64::from(SHARE_ALL + SHARE_ALL / 5) < cost {
+                return false;
+            }
+            self.saves = share(litlen_lens, 257..286) + SHARE_ALL / 5;
+        }
+        input * u64::from(self.saves) >= cost
     }
 }
 
 /// The steps of a [`StepTable`].
-pub(in crate::inflate) type Steps = [Step; SIZE];
+pub(in crate::inflate) type Steps = [Entry; SIZE];
 
 /// The table, indexed by the next `STEP_TABLEBITS` bits: 20 KiB.
 #[derive(Clone)]
@@ -220,7 +222,7 @@ impl StepTable {
     pub(in crate::inflate) const fn new() -> Self {
         StepTable {
             bits: [0; SIZE],
-            steps: [Step([0; 4]); SIZE],
+            steps: [Entry::new(0); SIZE],
             copy: SHORT_COPY,
             ready: false,
             useful: false,
@@ -340,7 +342,7 @@ impl StepTable {
         // Not `bits[0]`, which 32-bit targets don't have, so that it wouldn't
         // compile there.
         self.bits[..1].fill(OTHER as u8);
-        self.steps[..1].fill(Step([0; 4]));
+        self.steps[..1].fill(Entry::new(0));
         for total in 1..=MAX_BITS {
             let half = 1 << (total - 1);
             double(&mut self.bits, half);
@@ -456,7 +458,7 @@ impl StepTable {
     #[inline(always)]
     fn put(&mut self, slot: usize, bits: u8, word: u32) {
         self.bits[slot & MASK] = bits;
-        self.steps[slot & MASK] = Step(word.to_le_bytes());
+        self.steps[slot & MASK] = Entry::new(word);
     }
 }
 
@@ -474,6 +476,7 @@ const SHARE_ALL: u32 = 1 << MAX_CODEWORD_LEN;
 
 /// The share of all codewords that these symbols have, by the bits it leaves
 /// them: about how often they come up.
+#[inline(never)]
 fn share(lens: &[u8], syms: core::ops::Range<usize>) -> u32 {
     let lens = lens.iter().take(syms.end).skip(syms.start);
     lens.map(|&l| if l == 0 { 0 } else { SHARE_ALL >> l }).sum()
@@ -567,13 +570,13 @@ mod tests {
             long += usize::from(longest > SHORT_COPY);
             // A symbol's entry in the other tables, and the bits before it
             // (those of the main table if it is in a subtable).
-            let look_up = |table: &[u32], table_bits: u32, buf: usize| {
-                let e = table[buf & ((1 << table_bits) - 1)];
+            let look_up = |table: &[Entry], table_bits: u32, buf: usize| {
+                let e = table[buf & ((1 << table_bits) - 1)].get();
                 if e & HUFFDEC_LITERAL != 0 || e & HUFFDEC_SUBTABLE_POINTER == 0 {
                     return (e, 0);
                 }
                 let index = buf >> table_bits & ((1 << (e >> 8 & 0x3F)) - 1);
-                (table[(e >> 16) as usize + index], table_bits)
+                (table[(e >> 16) as usize + index].get(), table_bits)
             };
             // The value of an entry's symbol, and the bits of its codeword and
             // of all of it.

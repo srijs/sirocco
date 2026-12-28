@@ -179,10 +179,10 @@ fn step_loops<const WRITE: bool, const COPY: usize>(
 #[inline(never)]
 fn other_symbol<const WRITE: bool>(codes: &Codes, s: &mut FastState<'_>) -> Option<FastExit> {
     let mut saved = s.bits.buf;
-    let mut entry = codes.litlen[s.bits.peek(LITLEN_TABLEBITS)];
+    let mut entry = codes.litlen(s.bits.peek(LITLEN_TABLEBITS));
     s.bits.consume_entry(entry);
     if entry & (HUFFDEC_LITERAL | HUFFDEC_SUBTABLE_POINTER) == HUFFDEC_SUBTABLE_POINTER {
-        entry = codes.litlen[s.bits.subtable_index(entry)];
+        entry = codes.litlen(s.bits.subtable_index(entry));
         saved = s.bits.buf;
         s.bits.consume_entry(entry);
     }
@@ -410,10 +410,10 @@ fn step_loop<const WRITE: bool, const COPY: usize, const FAR: bool>(
 /// Decodes the offset at the front of `bits`, or 0 for an invalid one.
 #[inline(always)]
 fn decode_offset(codes: &Codes, bits: &mut Bits) -> usize {
-    let mut entry = codes.offset[bits.peek(OFFSET_TABLEBITS)];
+    let mut entry = codes.offset(bits.peek(OFFSET_TABLEBITS));
     if entry & HUFFDEC_EXCEPTIONAL != 0 {
         bits.consume(OFFSET_TABLEBITS);
-        entry = codes.offset[bits.subtable_index(entry)];
+        entry = codes.offset(bits.subtable_index(entry));
     }
     let saved = bits.buf;
     bits.consume_entry(entry);
